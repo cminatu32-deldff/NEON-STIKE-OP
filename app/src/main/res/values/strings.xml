@@ -1,0 +1,21 @@
+<resources>
+    <string name="app_name">Neon Strike Go</string>
+    <string name="title_tagline">ADAPTIVE 3D AR DRONE COMBAT</string>
+    <string name="mode_tdm">Team DM</string>
+    <string name="mode_ffa">Free-For-All</string>
+    <string name="mode_spike">Spike Ops</string>
+    <string name="btn_play_now">DEPLOY NOW</string>
+    <string name="btn_custom_match">CUSTOM OPS</string>
+    <string name="btn_armory">ARMORY</string>
+    <string name="btn_settings">SETTINGS</string>
+    <string name="btn_buy_phase">BUY PHASE</string>
+    <string name="btn_collect">COLLECT</string>
+    <string name="btn_plant_spike">HOLD TO PLANT</string>
+    <string name="btn_defuse_spike">HOLD TO DEFUSE</string>
+    <string name="btn_recenter">RECENTER</string>
+    <string name="label_out_of_zone">RETURN TO ARENA</string>
+    <string name="label_headshot">HEADSHOT</string>
+    <string name="label_body_hit">BODY</string>
+    <string name="label_limb_hit">LIMB</string>
+    <string name="label_shield_break">SHIELD BREAK</string>
+</resources>

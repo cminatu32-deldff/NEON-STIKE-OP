@@ -1,0 +1,6 @@
+{
+  "name": "Neon Strike Go",
+  "description": "Upgraded adaptive 3D AR drone combat shooter with real-world camera environment adaptation, fused 6DoF motion & PDR+GPS location tracking, thrust-vectoring quad-rotor drone physics, zero-ghosting solid OpenGL ES 3.0 rendering, 3D cover pillars, enemy projectiles, 9 futuristic weapons, and tactical Spike Ops.",
+  "requestFramePermissions": ["camera", "geolocation"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
