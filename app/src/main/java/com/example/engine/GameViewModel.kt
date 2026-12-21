@@ -13,6 +13,7 @@ import com.example.ar.RenderSceneSnapshot
 import com.example.audio.NeonAudioEngine
 import com.example.model.ArenaMapId
 import com.example.model.ArenaSector
+import com.example.model.AudioPackStyle
 import com.example.model.CareerStats
 import com.example.model.CoverPillar
 import com.example.model.CrosshairStyle
@@ -29,8 +30,10 @@ import com.example.model.GeoMath
 import com.example.model.GroundPickup
 import com.example.model.HitSoundStyle
 import com.example.model.HitZone
+import com.example.model.JoystickStyle
 import com.example.model.KillFeedEntry
 import com.example.model.LootType
+import com.example.model.MovementMode
 import com.example.model.OrientationMode
 import com.example.model.ScopeReticleStyle
 import com.example.model.ScoreboardRow
@@ -40,6 +43,7 @@ import com.example.model.SpikeState
 import com.example.model.TargetEntity
 import com.example.model.TeamId
 import com.example.model.Vec3
+import com.example.model.WeaponAnimStyle
 import com.example.model.WeaponId
 import com.example.model.defaultAmmoMap
 import kotlinx.coroutines.Job
@@ -132,6 +136,7 @@ class GameViewModel(application: Application) : AndroidViewModel(application) {
 
     init {
         audio.volume = _uiState.value.settings.masterVolume
+        audio.audioPack = _uiState.value.settings.audioPackStyle
         worldSites = sitesForMap(_uiState.value.selectedMap)
         worldSectors = sectorsForMap(_uiState.value.selectedMap)
         worldPillars = pillarsForMap(_uiState.value.selectedMap)
@@ -1501,6 +1506,7 @@ class GameViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun updateGpsMovement(dx: Float, dz: Float, accuracyM: Float, speedMps: Float, stepM: Float) {
+        if (_uiState.value.settings.movementMode == MovementMode.JOYSTICK) return
         if (dx != 0f || dz != 0f) movePlayerWorld(dx, dz)
         _uiState.update {
             it.copy(
@@ -1508,6 +1514,39 @@ class GameViewModel(application: Application) : AndroidViewModel(application) {
                 gpsAccuracyM = accuracyM,
                 walkingSpeedMps = speedMps,
                 distanceWalkedM = it.distanceWalkedM + stepM
+            )
+        }
+    }
+
+    /**
+     * Smooth 360-degree analog joystick movement relative to live phone camera heading.
+     * Works seamlessly in JOYSTICK (fixed spot) and HYBRID (real-life walk + stick together!) modes.
+     */
+    fun movePlayerContinuous(forwardInput: Float, rightInput: Float, dtSec: Float) {
+        val st = _uiState.value
+        if (st.phase != ScreenPhase.PLAYING && st.phase != ScreenPhase.BUY_PHASE) return
+        val mag = kotlin.math.sqrt(forwardInput * forwardInput + rightInput * rightInput)
+        if (mag < 0.08f) return
+        val headingRad = Math.toRadians((rendererRef?.currentHeadingDeg ?: st.headingDeg).toDouble()).toFloat()
+        val fwdX = sin(headingRad)
+        val fwdZ = -cos(headingRad)
+        val rightX = cos(headingRad)
+        val rightZ = sin(headingRad)
+        val clampedDt = dtSec.coerceIn(0.005f, 0.08f)
+        val baseSpeed = 4.6f * st.settings.joystickSpeedMult.coerceIn(0.5f, 2.0f) * st.settings.stepStrideScale.coerceIn(0.5f, 2.0f)
+        val dx = (fwdX * forwardInput + rightX * rightInput) * baseSpeed * clampedDt
+        val dz = (fwdZ * forwardInput + rightZ * rightInput) * baseSpeed * clampedDt
+        movePlayerWorld(dx, dz)
+        val dir = when {
+            abs(forwardInput) >= abs(rightInput) -> if (forwardInput > 0f) "FWD" else "BACK"
+            else -> if (rightInput > 0f) "RIGHT" else "LEFT"
+        }
+        lastStepDirAtMs = System.currentTimeMillis()
+        _uiState.update {
+            it.copy(
+                lastMoveDirLabel = "STICK $dir",
+                walkingSpeedMps = baseSpeed * mag.coerceAtMost(1f),
+                distanceWalkedM = it.distanceWalkedM + kotlin.math.sqrt(dx * dx + dz * dz)
             )
         }
     }
@@ -1521,7 +1560,7 @@ class GameViewModel(application: Application) : AndroidViewModel(application) {
         val fwdZ = -cos(headingRad)
         val rightX = cos(headingRad)
         val rightZ = sin(headingRad)
-        val step = 1.05f * _uiState.value.settings.stepStrideScale.coerceIn(0.5f, 2.0f)
+        val step = 1.05f * _uiState.value.settings.joystickSpeedMult.coerceIn(0.5f, 2.0f) * _uiState.value.settings.stepStrideScale.coerceIn(0.5f, 2.0f)
         val dx = (fwdX * forwardAmount + rightX * rightAmount) * step
         val dz = (fwdZ * forwardAmount + rightZ * rightAmount) * step
         movePlayerWorld(dx, dz)
@@ -1542,7 +1581,8 @@ class GameViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun updatePdrStep(dx: Float, dz: Float, stepM: Float, speedMps: Float, dirLabel: String = "FWD") {
-        if (!_uiState.value.settings.pdrWalkEnabled) return
+        val s = _uiState.value.settings
+        if (!s.pdrWalkEnabled || s.movementMode == MovementMode.JOYSTICK) return
         movePlayerWorld(dx, dz)
         lastStepDirAtMs = System.currentTimeMillis()
         _uiState.update {
@@ -1554,6 +1594,13 @@ class GameViewModel(application: Application) : AndroidViewModel(application) {
                 lastMoveDirLabel = dirLabel
             )
         }
+    }
+
+    fun previewWeaponSound() {
+        val st = _uiState.value
+        audio.volume = st.settings.masterVolume
+        audio.audioPack = st.settings.audioPackStyle
+        audio.playFire(st.selectedWeapon, st.settings.audioPackStyle)
     }
 
     fun updateEnvironmentProfile(profile: EnvironmentProfile) {
@@ -1595,6 +1642,7 @@ class GameViewModel(application: Application) : AndroidViewModel(application) {
     fun updateSettings(transform: (GameSettings) -> GameSettings) {
         val next = transform(_uiState.value.settings)
         audio.volume = next.masterVolume
+        audio.audioPack = next.audioPackStyle
         saveSettings(next)
         if (next.orientationMode != _uiState.value.settings.orientationMode) {
             onOrientationChanged?.invoke(next.orientationMode)
@@ -1678,7 +1726,9 @@ class GameViewModel(application: Application) : AndroidViewModel(application) {
             muzzleFlashEnabled = st.settings.muzzleFlashEnabled,
             weaponScale = st.settings.weaponScale,
             weaponHipOffsetX = st.settings.weaponHipOffsetX,
-            weaponHipOffsetY = st.settings.weaponHipOffsetY
+            weaponHipOffsetY = st.settings.weaponHipOffsetY,
+            weaponAnimStyle = st.settings.weaponAnimStyle,
+            showMuzzleSparks = st.settings.showMuzzleSparks
         )
     }
 
@@ -1742,6 +1792,16 @@ class GameViewModel(application: Application) : AndroidViewModel(application) {
             .putFloat("shake_mult", s.screenShakeMult)
             .putFloat("dmg_flash_alpha", s.damageFlashAlpha)
             .putFloat("weapon_bar_scale", s.weaponBarScale)
+            .putString("movement_mode", s.movementMode.name)
+            .putString("joystick_style", s.joystickStyle.name)
+            .putInt("joystick_size", s.joystickSizeDp)
+            .putFloat("joystick_speed", s.joystickSpeedMult)
+            .putString("weapon_anim", s.weaponAnimStyle.name)
+            .putString("audio_pack", s.audioPackStyle.name)
+            .putLong("scope_color", s.scopeColorHex)
+            .putFloat("scope_thick", s.scopeThickness)
+            .putFloat("scope_scale", s.scopeScale)
+            .putBoolean("muzzle_sparks", s.showMuzzleSparks)
             .apply()
     }
 
@@ -1803,7 +1863,17 @@ class GameViewModel(application: Application) : AndroidViewModel(application) {
         hitmarkerScale = prefs.getFloat("hitmarker_scale", 1.0f).coerceIn(0.6f, 1.6f),
         screenShakeMult = prefs.getFloat("shake_mult", 1.0f).coerceIn(0f, 1.6f),
         damageFlashAlpha = prefs.getFloat("dmg_flash_alpha", 0.65f).coerceIn(0f, 1.0f),
-        weaponBarScale = prefs.getFloat("weapon_bar_scale", 1.0f).coerceIn(0.8f, 1.3f)
+        weaponBarScale = prefs.getFloat("weapon_bar_scale", 1.0f).coerceIn(0.8f, 1.3f),
+        movementMode = runCatching { MovementMode.valueOf(prefs.getString("movement_mode", "HYBRID")!!) }.getOrDefault(MovementMode.HYBRID),
+        joystickStyle = runCatching { JoystickStyle.valueOf(prefs.getString("joystick_style", "ANALOG")!!) }.getOrDefault(JoystickStyle.ANALOG),
+        joystickSizeDp = prefs.getInt("joystick_size", 116).coerceIn(84, 156),
+        joystickSpeedMult = prefs.getFloat("joystick_speed", 1.0f).coerceIn(0.5f, 2.0f),
+        weaponAnimStyle = runCatching { WeaponAnimStyle.valueOf(prefs.getString("weapon_anim", "TACTICAL")!!) }.getOrDefault(WeaponAnimStyle.TACTICAL),
+        audioPackStyle = runCatching { AudioPackStyle.valueOf(prefs.getString("audio_pack", "TACTICAL")!!) }.getOrDefault(AudioPackStyle.TACTICAL),
+        scopeColorHex = prefs.getLong("scope_color", 0L),
+        scopeThickness = prefs.getFloat("scope_thick", 1.0f).coerceIn(0.6f, 1.8f),
+        scopeScale = prefs.getFloat("scope_scale", 1.0f).coerceIn(0.7f, 1.4f),
+        showMuzzleSparks = prefs.getBoolean("muzzle_sparks", true)
     )
 
     private fun saveCareerStats(c: CareerStats) {

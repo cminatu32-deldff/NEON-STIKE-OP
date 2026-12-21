@@ -231,7 +231,34 @@ enum class ScopeReticleStyle(val label: String) {
     CHEVRON("ACOG Chevron"),
     DUPLEX("Duplex 4X"),
     HOLO_BOX("Holo Box"),
-    PLASMA_GRID("Plasma Grid")
+    PLASMA_GRID("Plasma Grid"),
+    CROSS_DOT("Cross Dot"),
+    TRI_RING("Tri-Ring")
+}
+
+enum class MovementMode(val label: String, val desc: String) {
+    REAL_LIFE("Walk Only", "Move with real-life footsteps (PDR / GPS)"),
+    JOYSTICK("Joystick Only", "Play from one fixed spot with 360° stick"),
+    HYBRID("Both Active", "Footsteps AND 360° Joystick both work")
+}
+
+enum class JoystickStyle(val label: String) {
+    ANALOG("360° Stick"),
+    DPAD("4-Way Pad")
+}
+
+enum class WeaponAnimStyle(val label: String) {
+    TACTICAL("Tactical"),
+    HEAVY_KICK("Heavy Kick"),
+    SNAP_SMOOTH("Smooth"),
+    CYBER_FLOAT("Cyber Hover")
+}
+
+enum class AudioPackStyle(val label: String) {
+    TACTICAL("Tactical"),
+    SCIFI_SYNTH("Sci-Fi"),
+    ARCADE_RETRO("Arcade"),
+    SILENCED_OPS("Silenced")
 }
 
 enum class LootType(
@@ -320,7 +347,18 @@ data class GameSettings(
     val hitmarkerScale: Float = 1.0f,
     val screenShakeMult: Float = 1.0f,
     val damageFlashAlpha: Float = 0.65f,
-    val weaponBarScale: Float = 1.0f
+    val weaponBarScale: Float = 1.0f,
+    // Dual Movement Mode (Real-Life Walk / Joystick Only / Both) + Weapon Anim / Audio / Scope Style
+    val movementMode: MovementMode = MovementMode.HYBRID,
+    val joystickStyle: JoystickStyle = JoystickStyle.ANALOG,
+    val joystickSizeDp: Int = 116,
+    val joystickSpeedMult: Float = 1.0f,
+    val weaponAnimStyle: WeaponAnimStyle = WeaponAnimStyle.TACTICAL,
+    val audioPackStyle: AudioPackStyle = AudioPackStyle.TACTICAL,
+    val scopeColorHex: Long = 0L, // 0 = auto match weapon color
+    val scopeThickness: Float = 1.0f,
+    val scopeScale: Float = 1.0f,
+    val showMuzzleSparks: Boolean = true
 )
 
 data class Vec3(val x: Float, val y: Float, val z: Float)

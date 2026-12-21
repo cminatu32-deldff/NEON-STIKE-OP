@@ -420,6 +420,7 @@ private fun NeonStrikeApp(
                 state = state,
                 onAimDrag = { dx, dy -> sensorTracker.nudgeAim(dx, dy, 1.0f) },
                 onMoveRelative = viewModel::movePlayerRelative,
+                onMoveContinuous = viewModel::movePlayerContinuous,
                 onFireStart = viewModel::onFireStart,
                 onFireEnd = viewModel::onFireEnd,
                 onToggleAds = viewModel::toggleAds,
@@ -465,6 +466,7 @@ private fun NeonStrikeApp(
                 onUpdate = viewModel::updateSettings,
                 onResetUi = viewModel::resetUiSettings,
                 onRecenter = { sensorTracker.recenter() },
+                onPreviewSound = viewModel::previewWeaponSound,
                 onClose = viewModel::toggleSettings
             )
         }

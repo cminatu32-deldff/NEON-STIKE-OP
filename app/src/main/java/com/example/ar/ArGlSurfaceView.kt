@@ -9,6 +9,7 @@ import android.opengl.EGLDisplay
 import android.opengl.EGLSurface
 import android.opengl.GLES30
 import android.opengl.Matrix
+import android.util.Log
 import android.view.TextureView
 import com.example.model.CoverPillar
 import com.example.model.EnemyProjectile
@@ -23,6 +24,7 @@ import com.example.model.SpikeState
 import com.example.model.TargetEntity
 import com.example.model.TeamId
 import com.example.model.Vec3
+import com.example.model.WeaponAnimStyle
 import com.example.model.WeaponId
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -109,7 +111,9 @@ data class RenderSceneSnapshot(
     val muzzleFlashEnabled: Boolean = true,
     val weaponScale: Float = 1.0f,
     val weaponHipOffsetX: Float = 0.0f,
-    val weaponHipOffsetY: Float = 0.0f
+    val weaponHipOffsetY: Float = 0.0f,
+    val weaponAnimStyle: WeaponAnimStyle = WeaponAnimStyle.TACTICAL,
+    val showMuzzleSparks: Boolean = true
 )
 
 /**
@@ -431,6 +435,8 @@ class NeonArRenderer(
     private var hydraSpinSpeed = 0f
     private var hydraSpinAngle = 0f
     private var pumpRackTimer = 0f
+    private var equipTimer = 0f
+    private var lastDrawnWeapon: WeaponId = WeaponId.PULSE_BLASTER
     private var aspect = 16f / 9f
     private var currentFov = 62f
     private var avgDtMs = 16.6f
@@ -547,8 +553,11 @@ class NeonArRenderer(
     }
 
     fun onSurfaceChanged(width: Int, height: Int) {
-        GLES30.glViewport(0, 0, width, height)
-        aspect = if (height > 0) width.toFloat() / height.toFloat() else 16f / 9f
+        val safeW = max(1, width)
+        val safeH = max(1, height)
+        GLES30.glViewport(0, 0, safeW, safeH)
+        aspect = safeW.toFloat() / safeH.toFloat()
+        currentFov = snapshot.fov.coerceIn(18f, 92f)
         Matrix.perspectiveM(projMatrix, 0, currentFov, aspect, 0.08f, 180f)
     }
 
@@ -581,6 +590,21 @@ class NeonArRenderer(
         val b = (weapon.colorHex and 0xFF) / 255f
 
         synchronized(fxLock) {
+            if (snap.showMuzzleSparks && snap.muzzleFlashEnabled) {
+                repeat(3) {
+                    if (sparks.size < currentQualityTier.maxParticles * 2 + 12) {
+                        sparks.add(
+                            SparkEffect(
+                                ox, oy, oz,
+                                orient.forward.x * (5.5f + Random.nextFloat() * 3f) + (Random.nextFloat() - 0.5f) * 2.4f,
+                                orient.forward.y * (5.5f + Random.nextFloat() * 3f) + (Random.nextFloat() - 0.5f) * 2.4f,
+                                orient.forward.z * (5.5f + Random.nextFloat() * 3f) + (Random.nextFloat() - 0.5f) * 2.4f,
+                                1f, 0.92f, 0.55f, 0.11f, 0.11f, gravity = 0f, scale = 0.55f
+                            )
+                        )
+                    }
+                }
+            }
             val beamLife = if (weapon == WeaponId.LANCER_SNIPER) 0.34f else 0.16f
             beams.add(BeamEffect(ox, oy, oz, end.x, end.y, end.z, r, g, b, beamLife, beamLife))
             extraHits.forEach { eh ->
@@ -949,6 +973,11 @@ class NeonArRenderer(
         reloadTimer = (reloadTimer - dt).coerceAtLeast(0f)
         inspectTimer = (inspectTimer - dt).coerceAtLeast(0f)
         pumpRackTimer = (pumpRackTimer - dt).coerceAtLeast(0f)
+        equipTimer = (equipTimer - dt).coerceAtLeast(0f)
+        if (snap.weapon != lastDrawnWeapon) {
+            lastDrawnWeapon = snap.weapon
+            equipTimer = 0.28f
+        }
         hydraSpinSpeed = (hydraSpinSpeed - dt * 520f).coerceAtLeast(0f)
         hydraSpinAngle = (hydraSpinAngle + hydraSpinSpeed * dt) % 360f
 
@@ -1002,11 +1031,15 @@ class NeonArRenderer(
         }
 
         // World camera matrix (true 6DoF physical phone orientation + walking position!)
+        val nearZenith = abs(orient.forward.y) > 0.96f
+        val safeUpX = if (nearZenith) 0f else orient.up.x
+        val safeUpY = if (nearZenith) 0f else orient.up.y
+        val safeUpZ = if (nearZenith) -1f else orient.up.z
         Matrix.setLookAtM(
             viewMatrix, 0,
             camX, camY, camZ,
             camX + orient.forward.x, camY + orient.forward.y, camZ + orient.forward.z,
-            orient.up.x, orient.up.y, orient.up.z
+            safeUpX, safeUpY, safeUpZ
         )
         Matrix.multiplyMM(vpMatrix, 0, projMatrix, 0, viewMatrix, 0)
 
@@ -1460,27 +1493,55 @@ class NeonArRenderer(
         Matrix.setIdentityM(viewMatrix, 0)
         Matrix.multiplyMM(vpMatrix, 0, projMatrix, 0, viewMatrix, 0)
         GLES30.glUseProgram(program)
+
+        val anim = snap.weaponAnimStyle
+        val kickMult = when (anim) {
+            WeaponAnimStyle.TACTICAL -> 1.0f
+            WeaponAnimStyle.HEAVY_KICK -> 1.55f
+            WeaponAnimStyle.SNAP_SMOOTH -> 0.58f
+            WeaponAnimStyle.CYBER_FLOAT -> 0.80f
+        }
+        val equipFrac = (equipTimer / 0.28f).coerceIn(0f, 1f)
+        val equipDropY = -equipFrac * equipFrac * 0.28f
+        val equipPitch = -equipFrac * 36f
+        val equipRoll = equipFrac * 22f
+
         val hipX = (0.19f + snap.weaponHipOffsetX).coerceIn(0.04f, 0.36f)
         val hipY = (-0.20f + snap.weaponHipOffsetY).coerceIn(-0.34f, -0.06f)
         val hipZ = -0.68f
         val pumpKick = if (pumpRackTimer > 0f) sin((pumpRackTimer / 0.42f) * PI).toFloat() else 0f
-        val jitterX = if (weapon == WeaponId.VIPER_SMG && recoilAmount > 0.03f) sin(elapsedSec * 90f) * 0.012f else 0f
-        val boltRoll = if (weapon == WeaponId.LANCER_SNIPER) pumpKick * 18f else 0f
-        val swayX = if (snap.scopeBreathSway && adsBlend > 0.25f) sin(elapsedSec * 1.15f) * 0.0045f * adsBlend else 0f
-        val swayY = if (snap.scopeBreathSway && adsBlend > 0.25f) sin(elapsedSec * 2.3f) * 0.0030f * adsBlend else 0f
+        val jitterX = when {
+            weapon == WeaponId.VIPER_SMG && recoilAmount > 0.03f -> sin(elapsedSec * 90f) * 0.012f * kickMult
+            weapon == WeaponId.HYDRA_CANNON && hydraSpinSpeed > 120f -> sin(elapsedSec * 120f) * 0.006f
+            else -> 0f
+        }
+        val boltRoll = when (weapon) {
+            WeaponId.LANCER_SNIPER -> pumpKick * 22f * kickMult
+            WeaponId.NOVA_ARC -> sin(elapsedSec * 5.2f) * 2.2f * (1f - adsBlend)
+            WeaponId.AETHER_PLASMA -> sin(elapsedSec * 2.8f) * 1.4f * (1f - adsBlend)
+            else -> 0f
+        }
+        val swayFreq = if (anim == WeaponAnimStyle.SNAP_SMOOTH) 0.7f else 1.15f
+        val swayAmp = if (anim == WeaponAnimStyle.CYBER_FLOAT) 1.6f else 1.0f
+        val swayX = if (snap.scopeBreathSway && adsBlend > 0.25f) sin(elapsedSec * swayFreq) * 0.0045f * adsBlend else 0f
+        val swayY = if (snap.scopeBreathSway && adsBlend > 0.25f) sin(elapsedSec * swayFreq * 2f) * 0.0030f * adsBlend else 0f
+        val floatY = if (anim == WeaponAnimStyle.CYBER_FLOAT) sin(elapsedSec * 3.1f) * 0.014f * (1f - adsBlend) else 0f
+        val floatRoll = if (anim == WeaponAnimStyle.CYBER_FLOAT) sin(elapsedSec * 2.0f) * 4.5f * (1f - adsBlend) else 0f
+
         val x = hipX * (1f - adsBlend) + jitterX + swayX
-        val y = hipY * (1f - adsBlend) + (-0.072f) * adsBlend - recoilAmount * 0.025f - pumpKick * 0.04f + swayY
-        val z = hipZ + recoilAmount * 0.18f + adsBlend * 0.14f
-        val reloadTilt = if (reloadTimer > 0f) sin((reloadTimer / reloadDuration) * PI).toFloat() * 42f else 0f
-        val inspectSpin = if (inspectTimer > 0f) sin((inspectTimer / 1.6f) * PI).toFloat() * 58f else 0f
-        val breathY = sin(elapsedSec * 2.1f) * 0.005f * (1f - adsBlend)
+        val y = hipY * (1f - adsBlend) + (-0.072f) * adsBlend - recoilAmount * 0.026f * kickMult - pumpKick * 0.042f + swayY + equipDropY + floatY
+        val z = hipZ + recoilAmount * 0.18f * kickMult + adsBlend * 0.14f
+        val reloadTilt = if (reloadTimer > 0f) sin((reloadTimer / reloadDuration) * PI).toFloat() * (if (anim == WeaponAnimStyle.HEAVY_KICK) 52f else 42f) else 0f
+        val inspectSpin = if (inspectTimer > 0f) sin((inspectTimer / 1.6f) * PI).toFloat() * 64f else 0f
+        val breathY = sin(elapsedSec * 2.1f) * 0.005f * swayAmp * (1f - adsBlend)
         val wScale = 0.90f * snap.weaponScale.coerceIn(0.75f, 1.35f)
 
         Matrix.setIdentityM(tempBaseMatrix, 0)
         Matrix.translateM(tempBaseMatrix, 0, x, y + breathY, z)
-        Matrix.rotateM(tempBaseMatrix, 0, recoilAmount * (if (weapon == WeaponId.PULSE_BLASTER) 28f else 21f) - reloadTilt * 0.45f, 1f, 0f, 0f)
+        val pitchDeg = recoilAmount * (if (weapon == WeaponId.PULSE_BLASTER) 28f else 21f) * kickMult - reloadTilt * 0.45f + equipPitch
+        Matrix.rotateM(tempBaseMatrix, 0, pitchDeg, 1f, 0f, 0f)
         Matrix.rotateM(tempBaseMatrix, 0, inspectSpin, 0f, 1f, 0f)
-        Matrix.rotateM(tempBaseMatrix, 0, reloadTilt + boltRoll, 0f, 0f, 1f)
+        Matrix.rotateM(tempBaseMatrix, 0, reloadTilt + boltRoll + equipRoll + floatRoll, 0f, 0f, 1f)
         Matrix.scaleM(tempBaseMatrix, 0, wScale, wScale, wScale)
 
         val heatFlash = if (weapon.hasOverheat) (heatLevel * 0.5f) else 0f
@@ -1498,6 +1559,28 @@ class NeonArRenderer(
             System.arraycopy(tempBaseMatrix, 0, modelMatrix, 0, 16)
             Matrix.rotateM(modelMatrix, 0, hydraSpinAngle, 0f, 0f, 1f)
             drawMesh(hydraBarrelsMesh, flashAmt * 0.7f, 1f)
+        }
+
+        // Crisp additive 3D muzzle flash starburst at barrel tip
+        if (muzzleFlashTimer > 0f && snap.muzzleFlashEnabled && snap.showMuzzleSparks) {
+            val mfFrac = (muzzleFlashTimer / 0.08f).coerceIn(0f, 1f)
+            GLES30.glEnable(GLES30.GL_BLEND)
+            GLES30.glBlendFunc(GLES30.GL_SRC_ALPHA, GLES30.GL_ONE)
+            GLES30.glDepthMask(false)
+            System.arraycopy(tempBaseMatrix, 0, modelMatrix, 0, 16)
+            val muzzleZ = when (weapon) {
+                WeaponId.LANCER_SNIPER -> -0.78f
+                WeaponId.HYDRA_CANNON -> -0.68f
+                WeaponId.PULSE_BLASTER -> -0.34f
+                else -> -0.58f
+            }
+            Matrix.translateM(modelMatrix, 0, 0f, 0.06f, muzzleZ)
+            Matrix.rotateM(modelMatrix, 0, elapsedSec * 900f, 0f, 0f, 1f)
+            val sCore = 0.85f + mfFrac * 1.45f
+            Matrix.scaleM(modelMatrix, 0, sCore * 1.3f, sCore * 1.3f, sCore * 0.65f)
+            drawMesh(sparkCubeMesh, 1.0f, mfFrac * 0.92f, weapon.colorHex)
+            GLES30.glDisable(GLES30.GL_BLEND)
+            GLES30.glDepthMask(true)
         }
     }
 
@@ -1567,19 +1650,35 @@ class NeonArRenderer(
     }
 
     private fun createProgram(vs: String, fs: String): Int {
+        val status = IntArray(1)
         val vShader = GLES30.glCreateShader(GLES30.GL_VERTEX_SHADER).also {
             GLES30.glShaderSource(it, vs)
             GLES30.glCompileShader(it)
+            GLES30.glGetShaderiv(it, GLES30.GL_COMPILE_STATUS, status, 0)
+            if (status[0] == 0) {
+                Log.e("NeonArGl", "Vertex shader compile failed: ${GLES30.glGetShaderInfoLog(it)}")
+            }
         }
         val fShader = GLES30.glCreateShader(GLES30.GL_FRAGMENT_SHADER).also {
             GLES30.glShaderSource(it, fs)
             GLES30.glCompileShader(it)
+            GLES30.glGetShaderiv(it, GLES30.GL_COMPILE_STATUS, status, 0)
+            if (status[0] == 0) {
+                Log.e("NeonArGl", "Fragment shader compile failed: ${GLES30.glGetShaderInfoLog(it)}")
+            }
         }
-        return GLES30.glCreateProgram().also {
+        val prog = GLES30.glCreateProgram().also {
             GLES30.glAttachShader(it, vShader)
             GLES30.glAttachShader(it, fShader)
             GLES30.glLinkProgram(it)
+            GLES30.glGetProgramiv(it, GLES30.GL_LINK_STATUS, status, 0)
+            if (status[0] == 0) {
+                Log.e("NeonArGl", "Program link failed: ${GLES30.glGetProgramInfoLog(it)}")
+            }
         }
+        GLES30.glDeleteShader(vShader)
+        GLES30.glDeleteShader(fShader)
+        return prog
     }
 
     companion object {
@@ -1619,10 +1718,10 @@ class NeonArRenderer(
             uniform vec4 uTint;
             out vec4 fragColor;
             void main() {
-                vec3 n = normalize(vNormal);
-                vec3 viewDir = normalize(uCamPos - vWorldPos);
+                vec3 n = normalize(vNormal + vec3(0.0, 0.0001, 0.0));
+                vec3 viewDir = normalize(uCamPos - vWorldPos + vec3(0.0, 0.0, 0.0001));
                 vec3 lightDir = normalize(vec3(0.45, 0.85, 0.55));
-                vec3 halfVec = normalize(lightDir + viewDir);
+                vec3 halfVec = normalize(lightDir + viewDir + vec3(0.0, 0.0001, 0.0));
                 float diff = max(dot(n, lightDir), 0.0);
                 float spec = pow(max(dot(n, halfVec), 0.0), 28.0) * (0.28 + uEnvBright * 0.40);
                 float fresnel = pow(1.0 - max(dot(n, viewDir), 0.0), 3.0) * (1.0 - vEmissive * 0.5);

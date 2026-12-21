@@ -3,6 +3,7 @@ package com.example.audio
 import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioTrack
+import com.example.model.AudioPackStyle
 import com.example.model.HitSoundStyle
 import com.example.model.LootType
 import com.example.model.WeaponId
@@ -27,6 +28,9 @@ class NeonAudioEngine {
 
     @Volatile
     var volume: Float = 0.85f
+
+    @Volatile
+    var audioPack: AudioPackStyle = AudioPackStyle.TACTICAL
 
     private fun playSamples(samples: ShortArray) {
         if (muted || volume <= 0.01f) return
@@ -70,83 +74,114 @@ class NeonAudioEngine {
         return out
     }
 
-    fun playFire(weapon: WeaponId) {
-        val samples = when (weapon) {
+    fun playFire(weapon: WeaponId, pack: AudioPackStyle = audioPack) {
+        val pitchScale = when (pack) {
+            AudioPackStyle.TACTICAL -> 1.0f
+            AudioPackStyle.SCIFI_SYNTH -> 1.24f
+            AudioPackStyle.ARCADE_RETRO -> 1.48f
+            AudioPackStyle.SILENCED_OPS -> 0.78f
+        }
+        val noiseScale = when (pack) {
+            AudioPackStyle.TACTICAL -> 1.0f
+            AudioPackStyle.SCIFI_SYNTH -> 0.42f
+            AudioPackStyle.ARCADE_RETRO -> 0.25f
+            AudioPackStyle.SILENCED_OPS -> 1.25f
+        }
+        val raw = when (weapon) {
             // MX-9 Tactical Pistol: crisp supersonic snap + tight slide click
             WeaponId.PULSE_BLASTER -> synth(0.16f) { t, _ ->
-                val f = 540f * exp(-t * 22f) + 95f
+                val f = (540f * exp(-t * 22f) + 95f) * pitchScale
                 val punch = sin(2.0 * PI * f * t).toFloat() * exp(-t * 26f)
-                val snap = (Random.nextFloat() * 2f - 1f) * exp(-t * 36f) * 0.65f
-                val slide = if (t in 0.08f..0.11f) sin(2.0 * PI * 1450f * t).toFloat() * 0.22f else 0f
-                punch * 0.68f + snap + slide
+                val snap = (Random.nextFloat() * 2f - 1f) * exp(-t * 36f) * 0.65f * noiseScale
+                val slide = if (t in 0.08f..0.11f) sin(2.0 * PI * 1450f * pitchScale * t).toFloat() * 0.22f else 0f
+                shapePack(punch * 0.68f + snap + slide, t, f, pack)
             }
             // Viper-45 Vector SMG: ultra-tight brrrt chirp + snappy hiss
             WeaponId.VIPER_SMG -> synth(0.085f) { t, _ ->
-                val f = 360f * exp(-t * 28f) + 125f
+                val f = (360f * exp(-t * 28f) + 125f) * pitchScale
                 val sq = if (sin(2.0 * PI * f * t) > 0) 0.42f else -0.42f
-                val crack = (Random.nextFloat() * 2f - 1f) * exp(-t * 40f) * 0.52f
-                sq * exp(-t * 30f) + crack
+                val crack = (Random.nextFloat() * 2f - 1f) * exp(-t * 40f) * 0.52f * noiseScale
+                shapePack(sq * exp(-t * 30f) + crack, t, f, pack)
             }
             // Breacher-12 Shotgun: thunderous low-end boom + mechanical cha-chunk pump rack
             WeaponId.BREACHER_SHOTGUN -> synth(0.46f) { t, _ ->
-                val f = 145f * exp(-t * 7.5f) + 32f
+                val f = (145f * exp(-t * 7.5f) + 32f) * pitchScale
                 val boom = sin(2.0 * PI * f * t).toFloat() * exp(-t * 8.5f)
-                val blast = (Random.nextFloat() * 2f - 1f) * exp(-t * 8.0f) * 0.85f
+                val blast = (Random.nextFloat() * 2f - 1f) * exp(-t * 8.0f) * 0.85f * noiseScale
                 val pumpBack = if (t in 0.22f..0.28f) (Random.nextFloat() * 2f - 1f) * 0.32f * sin(PI * (t - 0.22f) / 0.06f).toFloat() else 0f
                 val pumpFwd = if (t in 0.32f..0.39f) (sin(2.0 * PI * 680f * t).toFloat() * 0.2f + (Random.nextFloat() * 2f - 1f) * 0.38f) * sin(PI * (t - 0.32f) / 0.07f).toFloat() else 0f
-                (boom * 0.72f + blast + pumpBack + pumpFwd).coerceIn(-1f, 1f)
+                shapePack(boom * 0.72f + blast + pumpBack + pumpFwd, t, f, pack)
             }
             // MK-18 Rail Carbine: punchy military rifle bark + metallic bolt ping
             WeaponId.MK18_CARBINE -> synth(0.18f) { t, _ ->
-                val f = 220f * exp(-t * 16f) + 52f
+                val f = (220f * exp(-t * 16f) + 52f) * pitchScale
                 val thump = sin(2.0 * PI * f * t).toFloat() * exp(-t * 19f)
-                val crack = (Random.nextFloat() * 2f - 1f) * exp(-t * 22f) * 0.75f
-                val railPing = sin(2.0 * PI * (1280f * exp(-t * 14f)) * t).toFloat() * exp(-t * 26f) * 0.22f
-                thump * 0.65f + crack + railPing
+                val crack = (Random.nextFloat() * 2f - 1f) * exp(-t * 22f) * 0.75f * noiseScale
+                val railPing = sin(2.0 * PI * (1280f * pitchScale * exp(-t * 14f)) * t).toFloat() * exp(-t * 26f) * 0.22f
+                shapePack(thump * 0.65f + crack + railPing, t, f, pack)
             }
-            // Lancer-88 Rail Sniper: electromagnetic charge whip + deafening thunder crack + bolt cycle
+            // Lancer-88 Rail Sniper: electromagnetic charge whip + thunder crack + bolt cycle
             WeaponId.LANCER_SNIPER -> synth(0.56f) { t, _ ->
-                val whine = if (t < 0.055f) sin(2.0 * PI * (480f + t * 24000f) * t).toFloat() * 0.5f else 0f
-                val f = 1850f * exp(-t * 11f) + 46f
+                val whine = if (t < 0.055f) sin(2.0 * PI * (480f + t * 24000f) * pitchScale * t).toFloat() * 0.5f else 0f
+                val f = (1850f * exp(-t * 11f) + 46f) * pitchScale
                 val crack = sin(2.0 * PI * f * t).toFloat() * exp(-t * 7.5f)
-                val thunder = (Random.nextFloat() * 2f - 1f) * exp(-t * 6.5f) * 0.75f
+                val thunder = (Random.nextFloat() * 2f - 1f) * exp(-t * 6.5f) * 0.75f * noiseScale
                 val bolt = if (t in 0.36f..0.46f) sin(2.0 * PI * 920f * t).toFloat() * exp(-(t - 0.36f) * 28f) * 0.28f else 0f
-                (whine + crack * 0.62f + thunder + bolt).coerceIn(-1f, 1f)
+                shapePack(whine + crack * 0.62f + thunder + bolt, t, f, pack)
             }
             // Hydra-6 Rotary Cannon: heavy gatling thump + spinning motor buzz
             WeaponId.HYDRA_CANNON -> synth(0.11f) { t, _ ->
-                val f = 195f * exp(-t * 15f) + 64f
-                val motor = sin(2.0 * PI * 285f * t).toFloat() * 0.25f * exp(-t * 12f)
+                val f = (195f * exp(-t * 15f) + 64f) * pitchScale
+                val motor = sin(2.0 * PI * 285f * pitchScale * t).toFloat() * 0.25f * exp(-t * 12f)
                 val saw = ((f * t) % 1f) * 2f - 1f
                 val punch = sin(2.0 * PI * f * t).toFloat() * exp(-t * 24f)
-                (saw * exp(-t * 24f) * 0.42f + punch * 0.5f + motor + (Random.nextFloat() * 2f - 1f) * exp(-t * 28f) * 0.4f).coerceIn(-1f, 1f)
+                shapePack(saw * exp(-t * 24f) * 0.42f + punch * 0.5f + motor + (Random.nextFloat() * 2f - 1f) * exp(-t * 28f) * 0.4f * noiseScale, t, f, pack)
             }
             // Aether-X Plasma Rifle: harmonic alien plasma throb & descending shimmer
             WeaponId.AETHER_PLASMA -> synth(0.22f) { t, _ ->
-                val f = 1040f * exp(-t * 9.5f) + 185f
+                val f = (1040f * exp(-t * 9.5f) + 185f) * pitchScale
                 val mod = sin(2.0 * PI * 78f * t) * 1.9f
                 val plasma = sin(2.0 * PI * f * t + mod).toFloat() * exp(-t * 12.5f)
-                val air = (Random.nextFloat() * 2f - 1f) * exp(-t * 22f) * 0.22f
-                (plasma * 0.78f + air).coerceIn(-1f, 1f)
+                val air = (Random.nextFloat() * 2f - 1f) * exp(-t * 22f) * 0.22f * noiseScale
+                shapePack(plasma * 0.78f + air, t, f, pack)
             }
             // Chrono-7 Pulse DMR: crystalline futuristic laser-carbine chime + crisp transient
             WeaponId.CHRONO_DMR -> synth(0.13f) { t, _ ->
-                val f = 1320f * exp(-t * 15f) + 260f
+                val f = (1320f * exp(-t * 15f) + 260f) * pitchScale
                 val harmonic = sin(2.0 * PI * f * t).toFloat() * 0.55f + sin(2.0 * PI * f * 1.5 * t).toFloat() * 0.28f
-                val snap = (Random.nextFloat() * 2f - 1f) * exp(-t * 45f) * 0.38f
-                (harmonic * exp(-t * 19f) + snap).coerceIn(-1f, 1f)
+                val snap = (Random.nextFloat() * 2f - 1f) * exp(-t * 45f) * 0.38f * noiseScale
+                shapePack(harmonic * exp(-t * 19f) + snap, t, f, pack)
             }
             // Nova-V Arc Cannon: violent high-voltage Tesla crackle & bass discharge
             WeaponId.NOVA_ARC -> synth(0.34f) { t, _ ->
-                val f = 480f + sin(2.0 * PI * 92f * t).toFloat() * 340f
+                val f = (480f + sin(2.0 * PI * 92f * t).toFloat() * 340f) * pitchScale
                 val arc = sin(2.0 * PI * f * t).toFloat() * exp(-t * 8.2f)
                 val sub = sin(2.0 * PI * (120f * exp(-t * 11f)) * t).toFloat() * exp(-t * 10f) * 0.5f
                 val gate = if (sin(t * 260f) > 0.1f) 0.7f else 0.08f
-                val crackle = (Random.nextFloat() * 2f - 1f) * gate * exp(-t * 7.5f)
-                (arc * 0.52f + sub + crackle).coerceIn(-1f, 1f)
+                val crackle = (Random.nextFloat() * 2f - 1f) * gate * exp(-t * 7.5f) * noiseScale
+                shapePack(arc * 0.52f + sub + crackle, t, f, pack)
             }
         }
-        playSamples(samples)
+        playSamples(raw)
+    }
+
+    private fun shapePack(base: Float, t: Float, f: Float, pack: AudioPackStyle): Float {
+        return when (pack) {
+            AudioPackStyle.TACTICAL -> base.coerceIn(-1f, 1f)
+            AudioPackStyle.SCIFI_SYNTH -> {
+                val shimmer = sin(2.0 * PI * (f * 1.5f) * t).toFloat() * exp(-t * 14f) * 0.26f
+                (base * 0.85f + shimmer).coerceIn(-1f, 1f)
+            }
+            AudioPackStyle.ARCADE_RETRO -> {
+                // Crisp stepped bit-crushed chiptune punch
+                val crushed = ((base * 5f).toInt()) / 5f
+                crushed.coerceIn(-1f, 1f)
+            }
+            AudioPackStyle.SILENCED_OPS -> {
+                // Tight damped pneumatic puff
+                (base * exp(-t * 12f) * 0.72f).coerceIn(-1f, 1f)
+            }
+        }
     }
 
     fun playHitmarker(isHeadshot: Boolean, style: HitSoundStyle) {

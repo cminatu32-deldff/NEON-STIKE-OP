@@ -24,6 +24,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.DirectionsWalk
 import androidx.compose.material.icons.filled.Explore
@@ -55,13 +56,17 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.example.model.AudioPackStyle
 import com.example.model.CrosshairStyle
 import com.example.model.FireButtonStyle
 import com.example.model.GameSettings
 import com.example.model.GameUiState
 import com.example.model.HitSoundStyle
+import com.example.model.JoystickStyle
+import com.example.model.MovementMode
 import com.example.model.OrientationMode
 import com.example.model.ScopeReticleStyle
+import com.example.model.WeaponAnimStyle
 import com.example.model.WeaponId
 import com.example.ui.theme.DisplayFont
 import com.example.ui.theme.MonoFont
@@ -93,12 +98,23 @@ private val CrosshairPalette = listOf(
     0xFFC084FCL to "Violet"
 )
 
+private val ScopeColorPalette = listOf(
+    0L to "Auto",
+    0xFF22D3EEL to "Cyan",
+    0xFF4ADE80L to "Green",
+    0xFFFACC15L to "Gold",
+    0xFFF43F5EL to "Red",
+    0xFFC084FCL to "Violet",
+    0xFFFFFFFFL to "White"
+)
+
 @Composable
 fun SettingsSheet(
     state: GameUiState,
     onUpdate: ((GameSettings) -> GameSettings) -> Unit,
     onResetUi: () -> Unit,
     onRecenter: () -> Unit,
+    onPreviewSound: () -> Unit = {},
     onClose: () -> Unit
 ) {
     val settings = state.settings
@@ -249,12 +265,55 @@ fun SettingsSheet(
                                 onUpdate { it.copy(cameraYawTrimDeg = v) }
                             }
 
+                            SectionLabel("MOVEMENT MODE (WALK / JOYSTICK / BOTH)", accent)
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                                MovementMode.entries.forEach { mm ->
+                                    ChipChoice(
+                                        label = mm.label,
+                                        active = settings.movementMode == mm,
+                                        accent = accent,
+                                        onClick = {
+                                            onUpdate {
+                                                it.copy(
+                                                    movementMode = mm,
+                                                    pdrWalkEnabled = mm != MovementMode.JOYSTICK,
+                                                    showMoveStick = mm != MovementMode.REAL_LIFE
+                                                )
+                                            }
+                                        },
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                }
+                            }
+                            Text(
+                                text = settings.movementMode.desc,
+                                fontFamily = MonoFont,
+                                fontSize = 10.sp,
+                                color = NeonColors.TextSecondary
+                            )
+
+                            SectionLabel("MOVING JOYSTICK (PLAY FROM ONE SPOT)", accent)
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                                JoystickStyle.entries.forEach { js ->
+                                    ChipChoice(
+                                        label = js.label,
+                                        active = settings.joystickStyle == js,
+                                        accent = accent,
+                                        onClick = { onUpdate { it.copy(joystickStyle = js) } },
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                }
+                            }
+                            SliderRow("Joystick Size", settings.joystickSizeDp.toFloat(), 84f..156f, accent, suffix = "dp") { v ->
+                                onUpdate { it.copy(joystickSizeDp = v.toInt()) }
+                            }
+                            SliderRow("Joystick Move Speed", settings.joystickSpeedMult, 0.5f..2.0f, accent, suffix = "x") { v ->
+                                onUpdate { it.copy(joystickSpeedMult = v) }
+                            }
+
                             SectionLabel("REAL-LIFE 4-WAY WALKING (FWD / BACK / LEFT / RIGHT)", accent)
                             ToggleRow("4-Way Footstep Walk Tracking (PDR)", settings.pdrWalkEnabled, accent) { v ->
                                 onUpdate { it.copy(pdrWalkEnabled = v) }
-                            }
-                            ToggleRow("On-Screen 4-Way Walk / Strafe Pad", settings.showMoveStick, accent) { v ->
-                                onUpdate { it.copy(showMoveStick = v) }
                             }
                             SliderRow("Step Distance Scale", settings.stepStrideScale, 0.5f..2.0f, accent, suffix = "x") { v ->
                                 onUpdate { it.copy(stepStrideScale = v) }
@@ -278,29 +337,32 @@ fun SettingsSheet(
                                 }
                             } else settings.scopeReticleStyle
 
+                            val previewColor = if (settings.scopeColorHex != 0L) Color(settings.scopeColorHex) else previewWeapon.color
                             Surface(
                                 color = Color(0xFF040814),
                                 shape = RoundedCornerShape(12.dp),
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .height(140.dp)
-                                    .border(1.dp, previewWeapon.color.copy(alpha = 0.6f), RoundedCornerShape(12.dp))
+                                    .height(146.dp)
+                                    .border(1.dp, previewColor.copy(alpha = 0.65f), RoundedCornerShape(12.dp))
                             ) {
                                 Box(modifier = Modifier.fillMaxSize()) {
                                     ScopeReticleCanvas(
                                         weapon = previewWeapon,
                                         effectiveStyle = effectiveStyle,
-                                        retColor = previewWeapon.color,
+                                        retColor = previewColor,
                                         heatLevel = 0.42f,
                                         hydraSpool = 0.72f,
                                         vignetteAlpha = settings.scopeVignetteAlpha,
+                                        thicknessMult = settings.scopeThickness,
+                                        scaleMult = settings.scopeScale,
                                         modifier = Modifier.fillMaxSize()
                                     )
                                     Text(
                                         text = "${previewWeapon.shortName} · ${settings.scopeReticleStyle.label.uppercase()}",
                                         fontFamily = MonoFont,
                                         fontSize = 9.sp,
-                                        color = previewWeapon.color,
+                                        color = previewColor,
                                         modifier = Modifier
                                             .align(Alignment.TopStart)
                                             .padding(10.dp)
@@ -310,10 +372,10 @@ fun SettingsSheet(
                                 }
                             }
 
-                            SectionLabel("OPTIC RETICLE OVERRIDE", accent)
+                            SectionLabel("OPTIC RETICLE OVERRIDE (8 STYLES)", accent)
                             val styles = ScopeReticleStyle.entries
-                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                                styles.take(3).forEach { rs ->
+                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
+                                styles.take(4).forEach { rs ->
                                     ChipChoice(
                                         label = rs.label.substringBefore(" "),
                                         active = settings.scopeReticleStyle == rs,
@@ -323,8 +385,8 @@ fun SettingsSheet(
                                     )
                                 }
                             }
-                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                                styles.drop(3).forEach { rs ->
+                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
+                                styles.drop(4).forEach { rs ->
                                     ChipChoice(
                                         label = rs.label.substringBefore(" "),
                                         active = settings.scopeReticleStyle == rs,
@@ -335,6 +397,45 @@ fun SettingsSheet(
                                 }
                             }
 
+                            SectionLabel("SCOPE RETICLE COLOR", accent)
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                ScopeColorPalette.forEach { (hex, label) ->
+                                    val selected = settings.scopeColorHex == hex
+                                    val swatchColor = if (hex == 0L) previewWeapon.color else Color(hex)
+                                    Box(
+                                        modifier = Modifier
+                                            .height(48.dp)
+                                            .clip(RoundedCornerShape(10.dp))
+                                            .background(if (selected) swatchColor.copy(alpha = 0.25f) else NeonColors.CardDark)
+                                            .border(if (selected) 2.dp else 1.dp, if (selected) swatchColor else NeonColors.BorderDim, RoundedCornerShape(10.dp))
+                                            .clickable { onUpdate { it.copy(scopeColorHex = hex) } }
+                                            .padding(horizontal = 10.dp),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .size(12.dp)
+                                                    .clip(CircleShape)
+                                                    .background(swatchColor)
+                                            )
+                                            Text(label, fontFamily = MonoFont, fontSize = 10.sp, color = if (selected) swatchColor else NeonColors.TextPrimary)
+                                        }
+                                    }
+                                }
+                            }
+
+                            SliderRow("Scope Line Thickness", settings.scopeThickness, 0.6f..1.8f, accent, suffix = "x") { v ->
+                                onUpdate { it.copy(scopeThickness = v) }
+                            }
+                            SliderRow("Scope Reticle Scale", settings.scopeScale, 0.7f..1.4f, accent, suffix = "x") { v ->
+                                onUpdate { it.copy(scopeScale = v) }
+                            }
                             ToggleRow("ADS Scope Optics Overlay", settings.scopeOverlay, accent) { v ->
                                 onUpdate { it.copy(scopeOverlay = v) }
                             }
@@ -351,6 +452,47 @@ fun SettingsSheet(
                                 onUpdate { it.copy(scopeVignetteAlpha = v) }
                             }
 
+                            SectionLabel("GUN ANIMATION STYLE", accent)
+                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
+                                WeaponAnimStyle.entries.forEach { wa ->
+                                    ChipChoice(
+                                        label = wa.label.substringBefore(" "),
+                                        active = settings.weaponAnimStyle == wa,
+                                        accent = accent,
+                                        onClick = { onUpdate { it.copy(weaponAnimStyle = wa) } },
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                }
+                            }
+
+                            SectionLabel("GUN SOUND PACK", accent)
+                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
+                                AudioPackStyle.entries.forEach { ap ->
+                                    ChipChoice(
+                                        label = ap.label,
+                                        active = settings.audioPackStyle == ap,
+                                        accent = accent,
+                                        onClick = {
+                                            onUpdate { it.copy(audioPackStyle = ap) }
+                                            onPreviewSound()
+                                        },
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                }
+                            }
+                            OutlinedButton(
+                                onClick = onPreviewSound,
+                                shape = RoundedCornerShape(10.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(48.dp)
+                                    .testTag("test_gun_sound_button")
+                            ) {
+                                Icon(Icons.AutoMirrored.Filled.VolumeUp, contentDescription = null, tint = accent, modifier = Modifier.size(18.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text("TEST ${previewWeapon.shortName} SOUND (${settings.audioPackStyle.label.uppercase()})", fontFamily = DisplayFont, fontSize = 12.sp, color = accent)
+                            }
+
                             SectionLabel("GUN MECHANICS & VIEWMODEL", accent)
                             ToggleRow("Auto-Fire When Locked on Target", settings.autoFireOnLock, accent) { v ->
                                 onUpdate { it.copy(autoFireOnLock = v) }
@@ -360,6 +502,9 @@ fun SettingsSheet(
                             }
                             ToggleRow("Muzzle Flash Glow", settings.muzzleFlashEnabled, accent) { v ->
                                 onUpdate { it.copy(muzzleFlashEnabled = v) }
+                            }
+                            ToggleRow("3D Muzzle Sparks & Starburst", settings.showMuzzleSparks, accent) { v ->
+                                onUpdate { it.copy(showMuzzleSparks = v) }
                             }
                             ToggleRow("3D Glowing Bullet Tracers", settings.bulletTracers, accent) { v ->
                                 onUpdate { it.copy(bulletTracers = v) }
@@ -554,6 +699,33 @@ fun SettingsSheet(
                         SettingsTab.AUDIO_FX -> {
                             SliderRow("Master Volume", settings.masterVolume, 0f..1f, accent, suffix = "%") { v ->
                                 onUpdate { it.copy(masterVolume = v) }
+                            }
+
+                            SectionLabel("GUN SOUND PACK", accent)
+                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
+                                AudioPackStyle.entries.forEach { ap ->
+                                    ChipChoice(
+                                        label = ap.label,
+                                        active = settings.audioPackStyle == ap,
+                                        accent = accent,
+                                        onClick = {
+                                            onUpdate { it.copy(audioPackStyle = ap) }
+                                            onPreviewSound()
+                                        },
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                }
+                            }
+                            OutlinedButton(
+                                onClick = onPreviewSound,
+                                shape = RoundedCornerShape(10.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(48.dp)
+                            ) {
+                                Icon(Icons.AutoMirrored.Filled.VolumeUp, contentDescription = null, tint = accent, modifier = Modifier.size(18.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text("PREVIEW WEAPON SOUND", fontFamily = DisplayFont, fontSize = 12.sp, color = accent)
                             }
 
                             SectionLabel("HITMARKER SOUND", accent)

@@ -82,6 +82,8 @@ import com.example.model.GameMode
 import com.example.model.GameUiState
 import com.example.model.GeoMath
 import com.example.model.HitZone
+import com.example.model.JoystickStyle
+import com.example.model.MovementMode
 import com.example.model.ScopeReticleStyle
 import com.example.model.ScreenPhase
 import com.example.model.SpikeState
@@ -92,6 +94,7 @@ import com.example.ui.theme.NeonColors
 import kotlinx.coroutines.delay
 import kotlin.math.abs
 import kotlin.math.cos
+import kotlin.math.hypot
 import kotlin.math.roundToInt
 import kotlin.math.sin
 
@@ -100,6 +103,7 @@ fun CombatHud(
     state: GameUiState,
     onAimDrag: (Float, Float) -> Unit,
     onMoveRelative: (Float, Float) -> Unit = { _, _ -> },
+    onMoveContinuous: (Float, Float, Float) -> Unit = { _, _, _ -> },
     onFireStart: () -> Unit,
     onFireEnd: () -> Unit,
     onToggleAds: () -> Unit,
@@ -177,7 +181,10 @@ fun CombatHud(
                 heatLevel = state.heatLevel,
                 hydraSpool = state.hydraSpoolFrac,
                 vignetteAlpha = s.scopeVignetteAlpha,
-                zoomMult = s.scopeZoomMult
+                zoomMult = s.scopeZoomMult,
+                scopeColorHex = s.scopeColorHex,
+                thicknessMult = s.scopeThickness,
+                scaleMult = s.scopeScale
             )
         }
 
@@ -239,18 +246,22 @@ fun CombatHud(
                                 )
                                 Text(
                                     text = buildString {
-                                        if (state.gpsActive) {
-                                            append("GPS ${if (state.gpsAccuracyM > 0f) "±${state.gpsAccuracyM.toInt()}m" else "OK"}")
-                                        } else {
-                                            append(if (state.pdrActive) "4-WAY PDR" else "GYRO")
+                                        val modeTag = when (s.movementMode) {
+                                            MovementMode.REAL_LIFE -> if (state.gpsActive) "GPS" else "WALK"
+                                            MovementMode.JOYSTICK -> "STICK"
+                                            MovementMode.HYBRID -> "WALK+STICK"
+                                        }
+                                        append(modeTag)
+                                        if (state.gpsActive && s.movementMode != MovementMode.JOYSTICK && state.gpsAccuracyM > 0f) {
+                                            append(" ±${state.gpsAccuracyM.toInt()}m")
                                         }
                                         append(" · ${state.distanceWalkedM.toInt()}m")
                                         if (state.lastMoveDirLabel != "IDLE") append(" [${state.lastMoveDirLabel}]")
-                                        else if (state.pdrSteps > 0) append(" (${state.pdrSteps}st)")
+                                        else if (state.pdrSteps > 0 && s.movementMode != MovementMode.JOYSTICK) append(" (${state.pdrSteps}st)")
                                     },
                                     fontFamily = MonoFont,
                                     fontSize = (9f * uiScale).sp,
-                                    color = if (state.lastMoveDirLabel != "IDLE") NeonColors.Amber else if (state.gpsActive || state.pdrActive) NeonColors.Emerald else NeonColors.Sky
+                                    color = if (state.lastMoveDirLabel != "IDLE") NeonColors.Amber else if (state.gpsActive || state.pdrActive || s.movementMode != MovementMode.REAL_LIFE) NeonColors.Emerald else NeonColors.Sky
                                 )
                             }
                             Row(
@@ -555,21 +566,32 @@ fun CombatHud(
                 }
             }
 
-            // 4B. Optional 4-Way Walk / Strafe Pad (FWD / BACK / LEFT / RIGHT)
-            if (s.showMoveStick) {
+            // 4B. Movement Control (360° Analog Joystick OR 4-Way D-Pad) — respects MovementMode!
+            val showMoveControls = (s.movementMode == MovementMode.JOYSTICK || s.movementMode == MovementMode.HYBRID) || s.showMoveStick
+            if (showMoveControls) {
                 val padAlign = if (s.leftHanded) Alignment.BottomEnd else Alignment.BottomStart
-                MovementDPad(
-                    accent = hudAccent,
-                    onStep = onMoveRelative,
-                    modifier = Modifier
-                        .align(padAlign)
-                        .alpha(hudAlpha)
-                        .padding(
-                            bottom = if (wide) 58.dp else 118.dp,
-                            start = if (s.leftHanded) 0.dp else 6.dp,
-                            end = if (s.leftHanded) 6.dp else 0.dp
-                        )
-                )
+                val padModifier = Modifier
+                    .align(padAlign)
+                    .alpha(hudAlpha)
+                    .padding(
+                        bottom = if (wide) 58.dp else 118.dp,
+                        start = if (s.leftHanded) 0.dp else 8.dp,
+                        end = if (s.leftHanded) 8.dp else 0.dp
+                    )
+                if (s.joystickStyle == JoystickStyle.ANALOG) {
+                    VirtualMoveJoystick(
+                        accent = hudAccent,
+                        sizeDp = s.joystickSizeDp,
+                        onMoveContinuous = onMoveContinuous,
+                        modifier = padModifier
+                    )
+                } else {
+                    MovementDPad(
+                        accent = hudAccent,
+                        onStep = onMoveRelative,
+                        modifier = padModifier
+                    )
+                }
             }
 
             // 5. COMBAT ACTION CLUSTER (Respects Left-Handed mode, Fire Button Style, Size, Opacity & Scale!)
@@ -1176,6 +1198,135 @@ private fun CrosshairGraphic(style: CrosshairStyle, color: Color, isAds: Boolean
 }
 
 /**
+ * Smooth 360-degree Analog Virtual Joystick for moving from one fixed spot (JOYSTICK mode)
+ * or seamlessly combined with real-life footsteps (HYBRID mode).
+ */
+@Composable
+private fun VirtualMoveJoystick(
+    accent: Color,
+    sizeDp: Int,
+    onMoveContinuous: (Float, Float, Float) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val safeSize = sizeDp.coerceIn(84, 156)
+    var knobOffset by remember { mutableStateOf(Offset.Zero) }
+    var normForward by remember { mutableStateOf(0f) }
+    var normRight by remember { mutableStateOf(0f) }
+    var dragging by remember { mutableStateOf(false) }
+
+    LaunchedEffect(dragging) {
+        if (!dragging) return@LaunchedEffect
+        var lastMs = System.currentTimeMillis()
+        while (dragging) {
+            delay(20L)
+            val nowMs = System.currentTimeMillis()
+            val dt = ((nowMs - lastMs) / 1000f).coerceIn(0.01f, 0.06f)
+            lastMs = nowMs
+            if (abs(normForward) > 0.08f || abs(normRight) > 0.08f) {
+                onMoveContinuous(normForward, normRight, dt)
+            }
+        }
+    }
+
+    Box(
+        modifier = modifier
+            .size(safeSize.dp)
+            .clip(CircleShape)
+            .pointerInput(safeSize) {
+                val maxR = size.width * 0.34f
+                detectDragGestures(
+                    onDragStart = { start ->
+                        dragging = true
+                        val cx = size.width / 2f
+                        val cy = size.height / 2f
+                        val dx = start.x - cx
+                        val dy = start.y - cy
+                        val dist = hypot(dx, dy)
+                        val clamped = if (dist > maxR && dist > 0f) Offset(dx / dist * maxR, dy / dist * maxR) else Offset(dx, dy)
+                        knobOffset = clamped
+                        normRight = (clamped.x / maxR).coerceIn(-1f, 1f)
+                        normForward = (-clamped.y / maxR).coerceIn(-1f, 1f)
+                    },
+                    onDrag = { change, dragAmount ->
+                        change.consume()
+                        val raw = knobOffset + dragAmount
+                        val dist = hypot(raw.x, raw.y)
+                        val clamped = if (dist > maxR && dist > 0f) Offset(raw.x / dist * maxR, raw.y / dist * maxR) else raw
+                        knobOffset = clamped
+                        normRight = (clamped.x / maxR).coerceIn(-1f, 1f)
+                        normForward = (-clamped.y / maxR).coerceIn(-1f, 1f)
+                    },
+                    onDragEnd = {
+                        dragging = false
+                        knobOffset = Offset.Zero
+                        normForward = 0f
+                        normRight = 0f
+                    },
+                    onDragCancel = {
+                        dragging = false
+                        knobOffset = Offset.Zero
+                        normForward = 0f
+                        normRight = 0f
+                    }
+                )
+            }
+            .testTag("virtual_joystick"),
+        contentAlignment = Alignment.Center
+    ) {
+        Canvas(modifier = Modifier.fillMaxSize()) {
+            val c = Offset(size.width / 2f, size.height / 2f)
+            val outerR = size.minDimension * 0.46f
+            val knobR = size.minDimension * 0.19f
+            val knobCenter = c + knobOffset
+
+            drawCircle(Color(0x99060D20), outerR, c)
+            drawCircle(
+                color = accent.copy(alpha = if (dragging) 0.90f else 0.52f),
+                radius = outerR,
+                center = c,
+                style = Stroke(width = if (dragging) 2.2.dp.toPx() else 1.4.dp.toPx())
+            )
+            // Cardinal tick guides
+            val tickIn = outerR * 0.72f
+            val tickOut = outerR * 0.88f
+            val tickCol = accent.copy(alpha = 0.55f)
+            drawLine(tickCol, Offset(c.x, c.y - tickOut), Offset(c.x, c.y - tickIn), 1.8.dp.toPx(), cap = StrokeCap.Round)
+            drawLine(tickCol, Offset(c.x, c.y + tickIn), Offset(c.x, c.y + tickOut), 1.8.dp.toPx(), cap = StrokeCap.Round)
+            drawLine(tickCol, Offset(c.x - tickOut, c.y), Offset(c.x - tickIn, c.y), 1.8.dp.toPx(), cap = StrokeCap.Round)
+            drawLine(tickCol, Offset(c.x + tickIn, c.y), Offset(c.x + tickOut, c.y), 1.8.dp.toPx(), cap = StrokeCap.Round)
+
+            // Vector tether when moving
+            if (dragging) {
+                drawLine(accent.copy(alpha = 0.55f), c, knobCenter, 3.dp.toPx(), cap = StrokeCap.Round)
+            }
+
+            // Thumbstick cap
+            drawCircle(
+                brush = Brush.radialGradient(
+                    colors = listOf(accent.copy(alpha = if (dragging) 0.95f else 0.70f), Color(0xFF0A1730)),
+                    center = Offset(knobCenter.x - knobR * 0.25f, knobCenter.y - knobR * 0.25f),
+                    radius = knobR * 1.4f
+                ),
+                radius = knobR,
+                center = knobCenter
+            )
+            drawCircle(Color.White.copy(alpha = if (dragging) 0.92f else 0.55f), knobR, knobCenter, style = Stroke(1.8.dp.toPx()))
+        }
+        if (!dragging) {
+            Text(
+                text = "MOVE",
+                fontFamily = MonoFont,
+                fontSize = 8.sp,
+                color = Color.White.copy(alpha = 0.65f),
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .padding(bottom = 8.dp)
+            )
+        }
+    }
+}
+
+/**
  * Optional on-screen 4-way camera-relative Walk/Strafe D-Pad (FWD / BACK / LEFT / RIGHT).
  * Every directional button preserves a >= 48dp accessible touch target.
  */
@@ -1234,7 +1385,10 @@ fun ScopeOverlayView(
     heatLevel: Float,
     hydraSpool: Float,
     vignetteAlpha: Float,
-    zoomMult: Float
+    zoomMult: Float,
+    scopeColorHex: Long = 0L,
+    thicknessMult: Float = 1.0f,
+    scaleMult: Float = 1.0f
 ) {
     val effectiveStyle = if (reticleStyle == ScopeReticleStyle.AUTO) {
         when (weapon) {
@@ -1247,10 +1401,11 @@ fun ScopeOverlayView(
         }
     } else reticleStyle
 
+    val baseRetColor = if (scopeColorHex != 0L) Color(scopeColorHex) else weapon.color
     val ret = when {
         isHead -> NeonColors.Amber
         isLocked -> NeonColors.Crimson
-        else -> weapon.color
+        else -> baseRetColor
     }
     val zoomLabel = when (weapon) {
         WeaponId.LANCER_SNIPER -> "${(8f * zoomMult).roundToInt()}X RAIL · PIERCE"
@@ -1272,6 +1427,8 @@ fun ScopeOverlayView(
             heatLevel = heatLevel,
             hydraSpool = hydraSpool,
             vignetteAlpha = vignetteAlpha,
+            thicknessMult = thicknessMult,
+            scaleMult = scaleMult,
             modifier = Modifier.fillMaxSize()
         )
         // Live rangefinder & optic spec pill tucked neatly below the reticle
@@ -1298,13 +1455,17 @@ internal fun ScopeReticleCanvas(
     heatLevel: Float,
     hydraSpool: Float,
     vignetteAlpha: Float,
+    thicknessMult: Float = 1.0f,
+    scaleMult: Float = 1.0f,
     modifier: Modifier = Modifier
 ) {
     Canvas(modifier = modifier) {
         val c = Offset(size.width / 2f, size.height / 2f)
         val minDim = minOf(size.width, size.height)
         val heavyScope = effectiveStyle == ScopeReticleStyle.MIL_DOT || effectiveStyle == ScopeReticleStyle.DUPLEX
-        val r = minDim * (if (heavyScope) 0.40f else 0.28f)
+        val sc = scaleMult.coerceIn(0.7f, 1.4f)
+        val th = thicknessMult.coerceIn(0.6f, 1.8f)
+        val r = minDim * (if (heavyScope) 0.40f else 0.28f) * sc
         val vig = vignetteAlpha.coerceIn(0.20f, 1.0f)
 
         // Outer lens vignette
@@ -1322,12 +1483,12 @@ internal fun ScopeReticleCanvas(
         val lineSoft = Color.White.copy(alpha = 0.65f)
         when (effectiveStyle) {
             ScopeReticleStyle.MIL_DOT -> {
-                drawCircle(retColor.copy(alpha = 0.85f), radius = r, center = c, style = Stroke(2.6.dp.toPx()))
-                drawCircle(Color.White.copy(alpha = 0.28f), radius = r * 0.92f, center = c, style = Stroke(1.dp.toPx()))
-                drawLine(lineSoft, Offset(c.x - r, c.y), Offset(c.x - 10.dp.toPx(), c.y), 1.4.dp.toPx())
-                drawLine(lineSoft, Offset(c.x + 10.dp.toPx(), c.y), Offset(c.x + r, c.y), 1.4.dp.toPx())
-                drawLine(lineSoft, Offset(c.x, c.y - r), Offset(c.x, c.y - 10.dp.toPx()), 1.4.dp.toPx())
-                drawLine(lineSoft, Offset(c.x, c.y + 10.dp.toPx()), Offset(c.x, c.y + r), 1.4.dp.toPx())
+                drawCircle(retColor.copy(alpha = 0.85f), radius = r, center = c, style = Stroke(2.6.dp.toPx() * th))
+                drawCircle(Color.White.copy(alpha = 0.28f), radius = r * 0.92f, center = c, style = Stroke(1.dp.toPx() * th))
+                drawLine(lineSoft, Offset(c.x - r, c.y), Offset(c.x - 10.dp.toPx(), c.y), 1.4.dp.toPx() * th)
+                drawLine(lineSoft, Offset(c.x + 10.dp.toPx(), c.y), Offset(c.x + r, c.y), 1.4.dp.toPx() * th)
+                drawLine(lineSoft, Offset(c.x, c.y - r), Offset(c.x, c.y - 10.dp.toPx()), 1.4.dp.toPx() * th)
+                drawLine(lineSoft, Offset(c.x, c.y + 10.dp.toPx()), Offset(c.x, c.y + r), 1.4.dp.toPx() * th)
                 // Thick outer mil-posts
                 drawLine(Color.Black, Offset(c.x - r, c.y), Offset(c.x - r * 0.55f, c.y), 4.5.dp.toPx())
                 drawLine(Color.Black, Offset(c.x + r * 0.55f, c.y), Offset(c.x + r, c.y), 4.5.dp.toPx())
@@ -1413,40 +1574,74 @@ internal fun ScopeReticleCanvas(
                 drawLine(retColor, Offset(c.x, c.y + holoR - 4.dp.toPx()), Offset(c.x, c.y + holoR + 8.dp.toPx()), 2.2.dp.toPx())
                 drawCircle(retColor, 3.dp.toPx(), c)
             }
+            ScopeReticleStyle.CROSS_DOT -> {
+                // Ultra-crisp competitive FPS cross-dot + windage ticks
+                val outerR = r * 0.68f
+                val gap = 7.dp.toPx() * sc
+                drawLine(retColor.copy(alpha = 0.90f), Offset(c.x - outerR, c.y), Offset(c.x - gap, c.y), 1.8.dp.toPx() * th, cap = StrokeCap.Round)
+                drawLine(retColor.copy(alpha = 0.90f), Offset(c.x + gap, c.y), Offset(c.x + outerR, c.y), 1.8.dp.toPx() * th, cap = StrokeCap.Round)
+                drawLine(retColor.copy(alpha = 0.90f), Offset(c.x, c.y - outerR), Offset(c.x, c.y - gap), 1.8.dp.toPx() * th, cap = StrokeCap.Round)
+                drawLine(retColor.copy(alpha = 0.90f), Offset(c.x, c.y + gap), Offset(c.x, c.y + outerR), 1.8.dp.toPx() * th, cap = StrokeCap.Round)
+                for (i in 1..2) {
+                    val d = outerR * (0.45f + i * 0.2f)
+                    drawLine(lineSoft, Offset(c.x - d, c.y - 4.dp.toPx()), Offset(c.x - d, c.y + 4.dp.toPx()), 1.2.dp.toPx() * th)
+                    drawLine(lineSoft, Offset(c.x + d, c.y - 4.dp.toPx()), Offset(c.x + d, c.y + 4.dp.toPx()), 1.2.dp.toPx() * th)
+                    drawLine(lineSoft, Offset(c.x - 4.dp.toPx(), c.y + d), Offset(c.x + 4.dp.toPx(), c.y + d), 1.2.dp.toPx() * th)
+                }
+                drawCircle(Color.White, 2.2.dp.toPx() * th, c)
+                drawCircle(retColor, 3.6.dp.toPx() * th, c, style = Stroke(1.3.dp.toPx() * th))
+            }
+            ScopeReticleStyle.TRI_RING -> {
+                // Futuristic 3-segment apex ring + floating center chevron
+                val tr = r * 0.72f
+                val arcRect = Size(tr * 2f, tr * 2f)
+                val arcTL = Offset(c.x - tr, c.y - tr)
+                listOf(-120f, 0f, 120f).forEach { startDeg ->
+                    drawArc(retColor.copy(alpha = 0.85f), startDeg + 14f, 92f, false, arcTL, arcRect, style = Stroke(3.2.dp.toPx() * th, cap = StrokeCap.Round))
+                }
+                drawCircle(Color.White.copy(alpha = 0.25f), tr * 0.52f, c, style = Stroke(1.2.dp.toPx() * th))
+                val chev = Path().apply {
+                    moveTo(c.x - 9.dp.toPx() * sc, c.y + 7.dp.toPx() * sc)
+                    lineTo(c.x, c.y - 3.dp.toPx() * sc)
+                    lineTo(c.x + 9.dp.toPx() * sc, c.y + 7.dp.toPx() * sc)
+                }
+                drawPath(chev, retColor, style = Stroke(2.4.dp.toPx() * th, cap = StrokeCap.Round))
+                drawCircle(Color.White, 2.2.dp.toPx() * th, c)
+            }
             ScopeReticleStyle.AUTO -> {
                 when (weapon) {
                     WeaponId.BREACHER_SHOTGUN -> {
                         // Wide tactical ghost-ring representing exact 5-pellet cone!
                         val sr = r * 0.66f
-                        drawCircle(retColor.copy(alpha = 0.75f), sr, c, style = Stroke(2.6.dp.toPx()))
+                        drawCircle(retColor.copy(alpha = 0.75f), sr, c, style = Stroke(2.6.dp.toPx() * th))
                         val spreadPx = sr * 0.58f
-                        drawCircle(retColor, 3.dp.toPx(), c)
-                        drawCircle(retColor, 2.5.dp.toPx(), Offset(c.x - spreadPx, c.y - spreadPx * 0.65f))
-                        drawCircle(retColor, 2.5.dp.toPx(), Offset(c.x + spreadPx, c.y - spreadPx * 0.65f))
-                        drawCircle(retColor, 2.5.dp.toPx(), Offset(c.x - spreadPx * 0.72f, c.y + spreadPx * 0.75f))
-                        drawCircle(retColor, 2.5.dp.toPx(), Offset(c.x + spreadPx * 0.72f, c.y + spreadPx * 0.75f))
+                        drawCircle(retColor, 3.dp.toPx() * th, c)
+                        drawCircle(retColor, 2.5.dp.toPx() * th, Offset(c.x - spreadPx, c.y - spreadPx * 0.65f))
+                        drawCircle(retColor, 2.5.dp.toPx() * th, Offset(c.x + spreadPx, c.y - spreadPx * 0.65f))
+                        drawCircle(retColor, 2.5.dp.toPx() * th, Offset(c.x - spreadPx * 0.72f, c.y + spreadPx * 0.75f))
+                        drawCircle(retColor, 2.5.dp.toPx() * th, Offset(c.x + spreadPx * 0.72f, c.y + spreadPx * 0.75f))
                     }
                     WeaponId.HYDRA_CANNON -> {
                         // Heavy rotary suppression ring + live spool arc!
                         val hr = r * 0.78f
-                        drawCircle(Color.White.copy(alpha = 0.25f), hr, c, style = Stroke(3.dp.toPx()))
-                        drawArc(retColor, -90f, 360f * hydraSpool.coerceIn(0.08f, 1f), false, Offset(c.x - hr, c.y - hr), Size(hr * 2f, hr * 2f), style = Stroke(4.dp.toPx(), cap = StrokeCap.Round))
-                        drawLine(retColor, Offset(c.x - 14.dp.toPx(), c.y), Offset(c.x + 14.dp.toPx(), c.y), 2.dp.toPx())
-                        drawLine(retColor, Offset(c.x, c.y - 14.dp.toPx()), Offset(c.x, c.y + 14.dp.toPx()), 2.dp.toPx())
+                        drawCircle(Color.White.copy(alpha = 0.25f), hr, c, style = Stroke(3.dp.toPx() * th))
+                        drawArc(retColor, -90f, 360f * hydraSpool.coerceIn(0.08f, 1f), false, Offset(c.x - hr, c.y - hr), Size(hr * 2f, hr * 2f), style = Stroke(4.dp.toPx() * th, cap = StrokeCap.Round))
+                        drawLine(retColor, Offset(c.x - 14.dp.toPx(), c.y), Offset(c.x + 14.dp.toPx(), c.y), 2.dp.toPx() * th)
+                        drawLine(retColor, Offset(c.x, c.y - 14.dp.toPx()), Offset(c.x, c.y + 14.dp.toPx()), 2.dp.toPx() * th)
                     }
                     else -> {
                         // MX-9 Reflex dot optic with crisp corner brackets
                         val br = r * 0.54f
-                        val len = 14.dp.toPx()
-                        drawLine(retColor, Offset(c.x - br, c.y - br), Offset(c.x - br + len, c.y - br), 2.4.dp.toPx())
-                        drawLine(retColor, Offset(c.x - br, c.y - br), Offset(c.x - br, c.y - br + len), 2.4.dp.toPx())
-                        drawLine(retColor, Offset(c.x + br, c.y - br), Offset(c.x + br - len, c.y - br), 2.4.dp.toPx())
-                        drawLine(retColor, Offset(c.x + br, c.y - br), Offset(c.x + br, c.y - br + len), 2.4.dp.toPx())
-                        drawLine(retColor, Offset(c.x - br, c.y + br), Offset(c.x - br + len, c.y + br), 2.4.dp.toPx())
-                        drawLine(retColor, Offset(c.x - br, c.y + br), Offset(c.x - br, c.y + br - len), 2.4.dp.toPx())
-                        drawLine(retColor, Offset(c.x + br, c.y + br), Offset(c.x + br - len, c.y + br), 2.4.dp.toPx())
-                        drawLine(retColor, Offset(c.x + br, c.y + br), Offset(c.x + br, c.y + br - len), 2.4.dp.toPx())
-                        drawCircle(retColor, 3.6.dp.toPx(), c)
+                        val len = 14.dp.toPx() * sc
+                        drawLine(retColor, Offset(c.x - br, c.y - br), Offset(c.x - br + len, c.y - br), 2.4.dp.toPx() * th)
+                        drawLine(retColor, Offset(c.x - br, c.y - br), Offset(c.x - br, c.y - br + len), 2.4.dp.toPx() * th)
+                        drawLine(retColor, Offset(c.x + br, c.y - br), Offset(c.x + br - len, c.y - br), 2.4.dp.toPx() * th)
+                        drawLine(retColor, Offset(c.x + br, c.y - br), Offset(c.x + br, c.y - br + len), 2.4.dp.toPx() * th)
+                        drawLine(retColor, Offset(c.x - br, c.y + br), Offset(c.x - br + len, c.y + br), 2.4.dp.toPx() * th)
+                        drawLine(retColor, Offset(c.x - br, c.y + br), Offset(c.x - br, c.y + br - len), 2.4.dp.toPx() * th)
+                        drawLine(retColor, Offset(c.x + br, c.y + br), Offset(c.x + br - len, c.y + br), 2.4.dp.toPx() * th)
+                        drawLine(retColor, Offset(c.x + br, c.y + br), Offset(c.x + br, c.y + br - len), 2.4.dp.toPx() * th)
+                        drawCircle(retColor, 3.6.dp.toPx() * th, c)
                     }
                 }
             }
