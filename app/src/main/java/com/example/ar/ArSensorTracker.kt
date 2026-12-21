@@ -17,16 +17,14 @@ import kotlin.math.sin
 import kotlin.math.sqrt
 
 /**
- * Upgraded 6DoF World-Anchored Rear-Camera Orientation + Pedestrian Dead Reckoning (PDR) Tracker.
+ * Upgraded Real-Life 1:1 6DoF Camera Orientation + True 4-Way World-Space Walking Tracker.
  *
- * Fixes & Upgrades:
- *  - Exact Android SensorManager.remapCoordinateSystem for all 4 display rotations so the 3D camera
- *    angle tracks your real phone movement 1:1 without drift, flipped axes, or gimbal glitching.
- *  - Adaptive velocity-aware exponential angle smoothing: ultra-snappy on quick turns (ZERO lag/ghosting)
- *    yet rock-steady when holding aim on a drone weak point!
- *  - Built-in real-world walking tracker (PDR): fuses TYPE_STEP_DETECTOR + TYPE_LINEAR_ACCELERATION
- *    (or high-pass filtered TYPE_ACCELEROMETER) so walking in real life — even indoors without GPS —
- *    moves your in-game 3D position immediately along your camera heading + produces live head-bob!
+ *  - TRUE 1:1 AR LOCK (default ON): Turn phone RIGHT → camera turns RIGHT 1:1; LEFT → LEFT;
+ *    UP → UP; DOWN → DOWN across ALL 4 screen orientations.
+ *  - WORLD-SPACE 4-WAY STEP VECTORING: Transforms linear acceleration by the live 3D rotation
+ *    matrix so stepping FRONT moves forward, BACK moves backward, LEFT strafes left, and
+ *    RIGHT strafes right — even indoors without GPS!
+ *  - Configurable stride scale, step sensitivity, gyro smoothing, and yaw fine-trim.
  */
 class ArSensorTracker(context: Context) : SensorEventListener {
 
@@ -44,7 +42,7 @@ class ArSensorTracker(context: Context) : SensorEventListener {
     private val activeRotationSensor: Sensor? = fullRotationSensor ?: gameRotationSensor
 
     private val rawMatrix = FloatArray(16)
-    private val remappedMatrix = FloatArray(16)
+    private val lastWorldMatrix = FloatArray(16).apply { this[0] = 1f; this[5] = 1f; this[10] = 1f; this[15] = 1f }
     private val accelValues = FloatArray(3)
     private val magValues = FloatArray(3)
     private val gravityEstimate = FloatArray(3)
@@ -54,26 +52,34 @@ class ArSensorTracker(context: Context) : SensorEventListener {
     private var gyroIntYaw = 0f
     private var gyroIntPitch = 0f
 
-    // PDR step/stride detection state
+    // 4-Way World-Space PDR Step Detection
     private var lastStepMs = 0L
     private var accelHpMag = 0f
     private var stepWaveArmed = false
     private var lastMotionMag = 0f
+    private var peakWorldEast = 0f
+    private var peakWorldNorth = 0f
     private var headBobPhase = 0f
     private var headBobAmp = 0f
+    private var smoothEastAcc = 0f
+    private var smoothNorthAcc = 0f
 
     private val lock = Any()
 
     @Volatile var gyroEnabled: Boolean = true
+    @Volatile var trueArLock: Boolean = true
     @Volatile var gyroSensitivity: Float = 1.0f
+    @Volatile var gyroSmoothing: Float = 0.45f
+    @Volatile var cameraYawTrimDeg: Float = 0f
     @Volatile var invertY: Boolean = false
     @Volatile var pdrEnabled: Boolean = true
+    @Volatile var stepStrideScale: Float = 1.0f
+    @Volatile var stepSensitivity: Float = 1.0f
 
     /**
-     * Callback invoked whenever a real physical footstep/stride is detected:
-     * (eastDeltaM, southDeltaM, stepLengthM, estimatedSpeedMps)
+     * (eastDeltaM, southDeltaM, stepLengthM, speedMps, directionLabel)
      */
-    @Volatile var onStepDetected: ((Float, Float, Float, Float) -> Unit)? = null
+    @Volatile var onStepDetected: ((Float, Float, Float, Float, String) -> Unit)? = null
 
     private var hasSensorSample = false
     private var activeSourceLabel = "CALIBRATING..."
@@ -92,6 +98,8 @@ class ArSensorTracker(context: Context) : SensorEventListener {
 
     private var pdrStepCount = 0
     private var lastKnownSpeedMps = 0f
+    private var lastMoveDir = "IDLE"
+    private var lastMoveDirAtMs = 0L
 
     data class CameraOrientation(
         val yawRad: Float,
@@ -111,6 +119,7 @@ class ArSensorTracker(context: Context) : SensorEventListener {
         val hasHardwareGyro: Boolean,
         val pdrReady: Boolean,
         val stepCount: Int,
+        val lastMoveDir: String,
         val compassHeadingDeg: Float,
         val sensorLabel: String
     )
@@ -118,7 +127,6 @@ class ArSensorTracker(context: Context) : SensorEventListener {
     fun start() {
         stop()
         lastGyroNs = 0L
-        // Orientation tracking
         if (activeRotationSensor != null) {
             sensorManager.registerListener(this, activeRotationSensor, SensorManager.SENSOR_DELAY_GAME)
         } else if (gyroSensor != null) {
@@ -127,7 +135,6 @@ class ArSensorTracker(context: Context) : SensorEventListener {
             sensorManager.registerListener(this, accelSensor, SensorManager.SENSOR_DELAY_GAME)
             sensorManager.registerListener(this, magSensor, SensorManager.SENSOR_DELAY_GAME)
         }
-        // Real-world walking (PDR) sensors — always register alongside orientation
         if (linearAccelSensor != null) {
             sensorManager.registerListener(this, linearAccelSensor, SensorManager.SENSOR_DELAY_GAME)
         } else if (accelSensor != null && activeRotationSensor != null) {
@@ -150,8 +157,12 @@ class ArSensorTracker(context: Context) : SensorEventListener {
         val isNineAxis = fullRotationSensor != null
         val hasMag = magSensor != null
         val hasPdr = stepDetectorSensor != null || linearAccelSensor != null || accelSensor != null
+        val now = System.currentTimeMillis()
+        val liveDir = if (now - lastMoveDirAtMs < 1400L) lastMoveDir else "IDLE"
         val label = when {
-            hasSensorSample -> if (hasPdr && pdrEnabled) "$activeSourceLabel · 6DoF" else activeSourceLabel
+            hasSensorSample -> if (hasPdr && pdrEnabled) {
+                "$activeSourceLabel · ${if (trueArLock) "1:1 AR" else "CUSTOM"}"
+            } else activeSourceLabel
             activeRotationSensor != null -> "CALIBRATING 6DoF..."
             gyroSensor != null -> "STARTING GYRO..."
             accelSensor != null && magSensor != null -> "STARTING COMPASS..."
@@ -163,6 +174,7 @@ class ArSensorTracker(context: Context) : SensorEventListener {
             hasHardwareGyro = gyroSensor != null || activeRotationSensor != null,
             pdrReady = hasPdr,
             stepCount = pdrStepCount,
+            lastMoveDir = liveDir,
             compassHeadingDeg = compassHeadingDeg,
             sensorLabel = label
         )
@@ -184,7 +196,7 @@ class ArSensorTracker(context: Context) : SensorEventListener {
         val ySign = if (invertY) 1f else -1f
         synchronized(lock) {
             touchYawRad += dxPx * scale
-            touchPitchRad = (touchPitchRad + dyPx * scale * ySign).coerceIn(-1.22f, 1.22f)
+            touchPitchRad = (touchPitchRad + dyPx * scale * ySign).coerceIn(-1.24f, 1.24f)
         }
     }
 
@@ -193,11 +205,7 @@ class ArSensorTracker(context: Context) : SensorEventListener {
             Sensor.TYPE_ROTATION_VECTOR,
             Sensor.TYPE_GAME_ROTATION_VECTOR -> {
                 SensorManager.getRotationMatrixFromVector(rawMatrix, event.values)
-                val label = if (event.sensor.type == Sensor.TYPE_ROTATION_VECTOR) {
-                    "9-AXIS FUSED"
-                } else {
-                    "6-AXIS GYRO"
-                }
+                val label = if (event.sensor.type == Sensor.TYPE_ROTATION_VECTOR) "9-AXIS FUSED" else "6-AXIS GYRO"
                 applyRotationMatrix(rawMatrix, label)
             }
             Sensor.TYPE_GYROSCOPE -> {
@@ -207,18 +215,19 @@ class ArSensorTracker(context: Context) : SensorEventListener {
                 }
                 val dt = ((event.timestamp - lastGyroNs) / 1_000_000_000f).coerceIn(0f, 0.08f)
                 lastGyroNs = event.timestamp
+                // Exact right-hand rule mapping so turning RIGHT ALWAYS turns RIGHT in every orientation!
                 val rot = currentDisplayRotation()
                 val yawRate: Float
                 val pitchRate: Float
                 when (rot) {
                     Surface.ROTATION_90 -> { yawRate = -event.values[0]; pitchRate = event.values[1] }
                     Surface.ROTATION_270 -> { yawRate = event.values[0]; pitchRate = -event.values[1] }
-                    Surface.ROTATION_180 -> { yawRate = -event.values[1]; pitchRate = -event.values[0] }
-                    else -> { yawRate = event.values[1]; pitchRate = event.values[0] }
+                    Surface.ROTATION_180 -> { yawRate = event.values[1]; pitchRate = -event.values[0] }
+                    else -> { yawRate = -event.values[1]; pitchRate = event.values[0] }
                 }
                 synchronized(lock) {
                     gyroIntYaw = wrapAngleRad(gyroIntYaw + yawRate * dt)
-                    gyroIntPitch = (gyroIntPitch + pitchRate * dt).coerceIn(-1.24f, 1.24f)
+                    gyroIntPitch = (gyroIntPitch + pitchRate * dt).coerceIn(-1.26f, 1.26f)
                     sensorYawRad = gyroIntYaw
                     sensorPitchRad = gyroIntPitch
                     sensorRollRad = 0f
@@ -235,16 +244,16 @@ class ArSensorTracker(context: Context) : SensorEventListener {
                 ) {
                     applyRotationMatrix(rawMatrix, "ACCEL+COMPASS")
                 }
-                // High-pass filter gravity for PDR fallback when linear_acceleration sensor is absent
                 if (linearAccelSensor == null) {
                     val alpha = 0.82f
                     gravityEstimate[0] = alpha * gravityEstimate[0] + (1f - alpha) * event.values[0]
                     gravityEstimate[1] = alpha * gravityEstimate[1] + (1f - alpha) * event.values[1]
                     gravityEstimate[2] = alpha * gravityEstimate[2] + (1f - alpha) * event.values[2]
-                    val lx = event.values[0] - gravityEstimate[0]
-                    val ly = event.values[1] - gravityEstimate[1]
-                    val lz = event.values[2] - gravityEstimate[2]
-                    processLinearAccelForStep(lx, ly, lz)
+                    processLinearAccelForStep(
+                        event.values[0] - gravityEstimate[0],
+                        event.values[1] - gravityEstimate[1],
+                        event.values[2] - gravityEstimate[2]
+                    )
                 }
             }
             Sensor.TYPE_MAGNETIC_FIELD -> {
@@ -261,7 +270,7 @@ class ArSensorTracker(context: Context) : SensorEventListener {
             }
             Sensor.TYPE_STEP_DETECTOR -> {
                 if (pdrEnabled) {
-                    triggerPhysicalStep(strideM = 0.72f)
+                    triggerPhysicalStep(strideM = 0.72f * stepStrideScale.coerceIn(0.4f, 1.8f))
                 }
             }
         }
@@ -269,20 +278,37 @@ class ArSensorTracker(context: Context) : SensorEventListener {
 
     private fun processLinearAccelForStep(lx: Float, ly: Float, lz: Float) {
         if (!pdrEnabled) return
+
+        // Transform device-space linear acceleration into TRUE world ENU horizontal space (East, North)
+        val worldEast: Float
+        val worldNorth: Float
+        synchronized(lock) {
+            worldEast = lastWorldMatrix[0] * lx + lastWorldMatrix[1] * ly + lastWorldMatrix[2] * lz
+            worldNorth = lastWorldMatrix[4] * lx + lastWorldMatrix[5] * ly + lastWorldMatrix[6] * lz
+            smoothEastAcc += (worldEast - smoothEastAcc) * 0.45f
+            smoothNorthAcc += (worldNorth - smoothNorthAcc) * 0.45f
+        }
+
         val mag = sqrt(lx * lx + ly * ly + lz * lz)
-        accelHpMag += (mag - accelHpMag) * 0.32f
+        accelHpMag += (mag - accelHpMag) * 0.34f
         val now = System.currentTimeMillis()
-        // Peak detection tuned to avoid false triggers from gentle aiming while catching real footsteps
-        if (accelHpMag > 2.35f && !stepWaveArmed) {
+        // Sensitivity scales threshold cleanly (higher sensitivity = detects softer indoor footsteps)
+        val threshold = (2.25f / stepSensitivity.coerceIn(0.5f, 1.8f)).coerceIn(1.1f, 3.8f)
+
+        if (accelHpMag > threshold && !stepWaveArmed) {
             stepWaveArmed = true
             lastMotionMag = accelHpMag
+            peakWorldEast = smoothEastAcc
+            peakWorldNorth = smoothNorthAcc
         } else if (stepWaveArmed) {
             if (accelHpMag > lastMotionMag) {
                 lastMotionMag = accelHpMag
-            } else if (accelHpMag < 1.35f) {
+                peakWorldEast = smoothEastAcc
+                peakWorldNorth = smoothNorthAcc
+            } else if (accelHpMag < threshold * 0.56f) {
                 stepWaveArmed = false
-                if (stepDetectorSensor == null && now - lastStepMs > 360L) {
-                    val stride = (0.58f + (lastMotionMag - 2.35f) * 0.08f).coerceIn(0.52f, 0.95f)
+                if (stepDetectorSensor == null && now - lastStepMs > 320L) {
+                    val stride = ((0.58f + (lastMotionMag - threshold) * 0.09f) * stepStrideScale).coerceIn(0.35f, 1.65f)
                     triggerPhysicalStep(stride)
                 }
             }
@@ -291,27 +317,68 @@ class ArSensorTracker(context: Context) : SensorEventListener {
 
     private fun triggerPhysicalStep(strideM: Float) {
         val now = System.currentTimeMillis()
-        val dtSec = if (lastStepMs > 0L) ((now - lastStepMs) / 1000f).coerceIn(0.28f, 3.0f) else 0.65f
-        if (now - lastStepMs < 270L) return
+        val dtSec = if (lastStepMs > 0L) ((now - lastStepMs) / 1000f).coerceIn(0.26f, 3.0f) else 0.6f
+        if (now - lastStepMs < 260L) return
         lastStepMs = now
-        val speed = (strideM / dtSec).coerceIn(0.4f, 4.5f)
+        val speed = (strideM / dtSec).coerceIn(0.4f, 4.8f)
+
         val dx: Float
         val dz: Float
+        val dirLabel: String
         synchronized(lock) {
             pdrStepCount++
             lastKnownSpeedMps = speed
-            headBobAmp = (headBobAmp + 0.055f).coerceAtMost(0.065f)
-            // Step forward along current camera horizontal direction (where phone is pointed!)
-            val yaw = smoothYaw
-            dx = sin(yaw) * strideM
-            dz = -cos(yaw) * strideM
+            headBobAmp = (headBobAmp + 0.055f).coerceAtMost(0.068f)
+
+            // Determine 4-way movement direction relative to live camera facing vector!
+            val fwdX = sin(smoothYaw)
+            val fwdZ = -cos(smoothYaw)
+            val rightX = cos(smoothYaw)
+            val rightZ = sin(smoothYaw)
+
+            val hLen = sqrt(peakWorldEast * peakWorldEast + peakWorldNorth * peakWorldNorth)
+            if (hLen > 0.75f) {
+                // Convert world ENU (East, North) → OpenGL XZ (+X East, -Z North)
+                val stepGlX = peakWorldEast / hLen
+                val stepGlZ = -peakWorldNorth / hLen
+                val fwdDot = stepGlX * fwdX + stepGlZ * fwdZ
+                val rightDot = stepGlX * rightX + stepGlZ * rightZ
+
+                // Snap slightly toward clean 4-way walking so indoor stepping feels rock-solid!
+                val moveX: Float
+                val moveZ: Float
+                when {
+                    abs(fwdDot) >= abs(rightDot) -> {
+                        val sgn = if (fwdDot >= 0f) 1f else -1f
+                        moveX = fwdX * sgn
+                        moveZ = fwdZ * sgn
+                        dirLabel = if (sgn > 0f) "FWD" else "BACK"
+                    }
+                    else -> {
+                        val sgn = if (rightDot >= 0f) 1f else -1f
+                        moveX = rightX * sgn
+                        moveZ = rightZ * sgn
+                        dirLabel = if (sgn > 0f) "RIGHT" else "LEFT"
+                    }
+                }
+                dx = moveX * strideM
+                dz = moveZ * strideM
+            } else {
+                // Pure vertical footstep (e.g., walking straight ahead gently holding phone still)
+                dx = fwdX * strideM
+                dz = fwdZ * strideM
+                dirLabel = "FWD"
+            }
+            lastMoveDir = dirLabel
+            lastMoveDirAtMs = now
+            peakWorldEast = 0f
+            peakWorldNorth = 0f
         }
-        onStepDetected?.invoke(dx, dz, strideM, speed)
+        onStepDetected?.invoke(dx, dz, strideM, speed, dirLabel)
     }
 
     private fun applyRotationMatrix(mat: FloatArray, label: String) {
-        // Rear camera optical axis is always (0, 0, -1) in device coordinates.
-        // Column 2 negated yields the true world-space ENU look vector.
+        // Rear camera optical axis is always (0, 0, -1) in device coords.
         val fwdEast = -mat[2]
         val fwdNorth = -mat[6]
         val fwdUp = -mat[10]
@@ -320,11 +387,11 @@ class ArSensorTracker(context: Context) : SensorEventListener {
         val glFy = fwdUp.coerceIn(-0.998f, 0.998f)
         val glFz = -fwdNorth
 
+        // Turning phone RIGHT increases fwdEast (+X) → atan2(glFx, -glFz) increases → turns RIGHT 1:1!
         val rawYaw = atan2(glFx.toDouble(), (-glFz).toDouble()).toFloat()
         val rawPitch = asin(glFy.toDouble()).toFloat()
         val trueCompass = ((Math.toDegrees(rawYaw.toDouble()).toFloat()) + 360f) % 360f
 
-        // Compute horizon roll accurately relative to current screen rotation
         val rot = currentDisplayRotation()
         val (upDevX, upDevY) = when (rot) {
             Surface.ROTATION_90 -> Pair(1f, 0f)
@@ -332,28 +399,14 @@ class ArSensorTracker(context: Context) : SensorEventListener {
             Surface.ROTATION_180 -> Pair(0f, -1f)
             else -> Pair(0f, 1f)
         }
-        // Remap check keeps roll horizon stable
-        val axisX = when (rot) {
-            Surface.ROTATION_90 -> SensorManager.AXIS_Y
-            Surface.ROTATION_270 -> SensorManager.AXIS_MINUS_Y
-            Surface.ROTATION_180 -> SensorManager.AXIS_MINUS_X
-            else -> SensorManager.AXIS_X
-        }
-        val axisY = when (rot) {
-            Surface.ROTATION_90 -> SensorManager.AXIS_MINUS_X
-            Surface.ROTATION_270 -> SensorManager.AXIS_X
-            Surface.ROTATION_180 -> SensorManager.AXIS_MINUS_Y
-            else -> SensorManager.AXIS_Y
-        }
-        SensorManager.remapCoordinateSystem(mat, axisX, axisY, remappedMatrix)
-
         val upEast = mat[0] * upDevX + mat[1] * upDevY
         val upNorth = mat[4] * upDevX + mat[5] * upDevY
         val upZ = mat[8] * upDevX + mat[9] * upDevY
         val sideComp = (upEast * (-fwdNorth) - upNorth * fwdEast)
-        val rawRoll = atan2(sideComp.toDouble(), upZ.toDouble()).toFloat() * 0.16f
+        val rawRoll = atan2(sideComp.toDouble(), upZ.toDouble()).toFloat() * 0.14f
 
         synchronized(lock) {
+            System.arraycopy(mat, 0, lastWorldMatrix, 0, 16)
             if (!hasSensorSample) {
                 yawOffsetRad = rawYaw
                 hasSensorSample = true
@@ -388,15 +441,18 @@ class ArSensorTracker(context: Context) : SensorEventListener {
         val targetPitch: Float
         val targetRoll: Float
         val bobOffset: Float
+        val yawTrimRad = Math.toRadians(cameraYawTrimDeg.toDouble()).toFloat()
+
         synchronized(lock) {
             val relYaw = wrapAngleRad(sensorYawRad - yawOffsetRad)
-            val gyroYaw = if (gyroEnabled && hasSensorSample) relYaw * gyroSensitivity else 0f
+            val effSens = if (trueArLock) 1.0f else gyroSensitivity
+            val gyroYaw = if (gyroEnabled && hasSensorSample) relYaw * effSens else 0f
             val gyroPitch = if (gyroEnabled && hasSensorSample) {
-                sensorPitchRad * gyroSensitivity * (if (invertY) -1f else 1f)
+                sensorPitchRad * effSens * (if (invertY) -1f else 1f)
             } else 0f
 
-            targetYaw = gyroYaw + touchYawRad
-            targetPitch = (gyroPitch + touchPitchRad).coerceIn(-1.26f, 1.26f)
+            targetYaw = gyroYaw + yawTrimRad + touchYawRad
+            targetPitch = (gyroPitch + touchPitchRad).coerceIn(-1.28f, 1.28f)
             targetRoll = if (gyroEnabled && hasSensorSample) sensorRollRad else 0f
 
             if (!initializedSmooth) {
@@ -405,11 +461,12 @@ class ArSensorTracker(context: Context) : SensorEventListener {
                 smoothRoll = targetRoll
                 initializedSmooth = true
             } else {
-                // Velocity-adaptive smoothing: eliminates micro-jitter while keeping fast snaps instant (no ghost/lag!)
+                // Configurable smoothing blended with velocity-adaptive snap (1:1 instant on real flicks!)
+                val baseAlpha = (1.0f - gyroSmoothing.coerceIn(0f, 0.88f) * 0.72f).coerceIn(0.22f, 0.92f)
                 val yawDelta = abs(wrapAngleRad(targetYaw - smoothYaw))
                 val pitchDelta = abs(targetPitch - smoothPitch)
-                val yawAlpha = (0.36f + yawDelta * 1.45f).coerceIn(0.36f, 0.88f)
-                val pitchAlpha = (0.36f + pitchDelta * 1.45f).coerceIn(0.36f, 0.88f)
+                val yawAlpha = (baseAlpha + yawDelta * 1.6f).coerceIn(0.22f, 0.96f)
+                val pitchAlpha = (baseAlpha + pitchDelta * 1.6f).coerceIn(0.22f, 0.96f)
                 smoothYaw = lerpAngle(smoothYaw, targetYaw, yawAlpha)
                 smoothPitch += (targetPitch - smoothPitch) * pitchAlpha
                 smoothRoll += (targetRoll - smoothRoll) * 0.25f

@@ -70,6 +70,11 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material.icons.filled.KeyboardArrowLeft
+import androidx.compose.material.icons.filled.KeyboardArrowRight
+import androidx.compose.material.icons.filled.KeyboardArrowUp
+import androidx.compose.runtime.LaunchedEffect
 import com.example.model.CrosshairStyle
 import com.example.model.EnemyType
 import com.example.model.FireButtonStyle
@@ -77,19 +82,24 @@ import com.example.model.GameMode
 import com.example.model.GameUiState
 import com.example.model.GeoMath
 import com.example.model.HitZone
+import com.example.model.ScopeReticleStyle
 import com.example.model.ScreenPhase
 import com.example.model.SpikeState
 import com.example.model.WeaponId
 import com.example.ui.theme.DisplayFont
 import com.example.ui.theme.MonoFont
 import com.example.ui.theme.NeonColors
+import kotlinx.coroutines.delay
 import kotlin.math.abs
+import kotlin.math.cos
 import kotlin.math.roundToInt
+import kotlin.math.sin
 
 @Composable
 fun CombatHud(
     state: GameUiState,
     onAimDrag: (Float, Float) -> Unit,
+    onMoveRelative: (Float, Float) -> Unit = { _, _ -> },
     onFireStart: () -> Unit,
     onFireEnd: () -> Unit,
     onToggleAds: () -> Unit,
@@ -115,19 +125,40 @@ fun CombatHud(
     val lowHp = state.alive && state.hp <= 30
     val canCollect = state.alive && state.nearestPickup != null && state.nearestPickupDist <= 6.8f
     var isFiringPressed by remember { mutableStateOf(false) }
+    var hitmarkerVisible by remember { mutableStateOf(false) }
+    var dmgFlashVisible by remember { mutableStateOf(false) }
     val s = state.settings
     val hudAccent = Color(s.accentColorHex)
     val hudAlpha = s.hudOpacity.coerceIn(0.4f, 1f)
     val uiScale = s.uiScale.coerceIn(0.8f, 1.2f)
 
+    LaunchedEffect(state.hitmarkerSeq) {
+        if (state.hitmarkerSeq > 0L) {
+            hitmarkerVisible = true
+            delay(170L)
+            hitmarkerVisible = false
+        }
+    }
+    LaunchedEffect(state.damageFlashSeq) {
+        if (state.damageFlashSeq > 0L) {
+            dmgFlashVisible = true
+            delay(220L)
+            dmgFlashVisible = false
+        }
+    }
+
+    val shakePx = (state.shakeStrength * s.screenShakeMult).coerceIn(0f, 1.8f) * 10f
+    val shakeX = if (shakePx > 0.2f) (sin(state.hitmarkerSeq * 1.9f + state.shakeStrength * 45f) * shakePx).roundToInt() else 0
+    val shakeY = if (shakePx > 0.2f) (cos(state.damageFlashSeq * 2.3f + state.shakeStrength * 51f) * shakePx * 0.7f).roundToInt() else 0
+
     BoxWithConstraints(
         modifier = Modifier
             .fillMaxSize()
-            .pointerInput(state.settings.touchSensitivity, state.settings.adsSensitivity, state.isAds) {
+            .pointerInput(state.settings.touchSensitivity, state.settings.adsSensitivity, state.settings.scopeSensitivity, state.isAds, weapon) {
                 detectDragGestures { change, dragAmount ->
                     change.consume()
                     val mult = if (state.isAds) {
-                        if (weapon == WeaponId.LANCER_SNIPER) state.settings.scopeSensitivity else state.settings.adsSensitivity
+                        if (weapon == WeaponId.LANCER_SNIPER || weapon == WeaponId.CHRONO_DMR) state.settings.scopeSensitivity else state.settings.adsSensitivity
                     } else state.settings.touchSensitivity
                     onAimDrag(dragAmount.x * mult, dragAmount.y * mult)
                 }
@@ -135,32 +166,43 @@ fun CombatHud(
     ) {
         val wide = maxWidth > maxHeight
 
-        // Scope overlay when ADS
+        // Full per-weapon ADS Scope overlay
         if (state.isAds && state.settings.scopeOverlay) {
             ScopeOverlayView(
                 weapon = weapon,
+                reticleStyle = s.scopeReticleStyle,
                 isLocked = state.lockedTargetName != null,
-                isHead = state.lockedTargetZone == HitZone.HEAD
+                isHead = state.lockedTargetZone == HitZone.HEAD,
+                targetDistM = state.lockedTargetDist,
+                heatLevel = state.heatLevel,
+                hydraSpool = state.hydraSpoolFrac,
+                vignetteAlpha = s.scopeVignetteAlpha,
+                zoomMult = s.scopeZoomMult
             )
         }
 
-        // Low HP pulsing red vignette
-        if (lowHp) {
+        // Low HP or Hit Damage crimson vignette
+        if (lowHp || (dmgFlashVisible && s.damageFlashAlpha > 0.02f)) {
+            val alpha = when {
+                dmgFlashVisible -> s.damageFlashAlpha.coerceIn(0.05f, 0.95f)
+                else -> 0.44f
+            }
             Box(
                 modifier = Modifier
                     .fillMaxSize()
                     .background(
                         Brush.radialGradient(
-                            colors = listOf(Color.Transparent, NeonColors.Crimson.copy(alpha = 0.44f))
+                            colors = listOf(Color.Transparent, NeonColors.Crimson.copy(alpha = alpha))
                         )
                     )
             )
         }
 
-        // Safe-area HUD layer
+        // Safe-area HUD layer with subtle screen shake
         Box(
             modifier = Modifier
                 .fillMaxSize()
+                .offset { IntOffset(shakeX, shakeY) }
                 .windowInsetsPadding(WindowInsets.safeDrawing)
                 .padding(horizontal = 12.dp, vertical = 6.dp)
         ) {
@@ -200,14 +242,15 @@ fun CombatHud(
                                         if (state.gpsActive) {
                                             append("GPS ${if (state.gpsAccuracyM > 0f) "±${state.gpsAccuracyM.toInt()}m" else "OK"}")
                                         } else {
-                                            append(if (state.pdrActive) "6DoF PDR" else "GYRO")
+                                            append(if (state.pdrActive) "4-WAY PDR" else "GYRO")
                                         }
                                         append(" · ${state.distanceWalkedM.toInt()}m")
-                                        if (state.pdrSteps > 0) append(" (${state.pdrSteps}st)")
+                                        if (state.lastMoveDirLabel != "IDLE") append(" [${state.lastMoveDirLabel}]")
+                                        else if (state.pdrSteps > 0) append(" (${state.pdrSteps}st)")
                                     },
                                     fontFamily = MonoFont,
                                     fontSize = (9f * uiScale).sp,
-                                    color = if (state.gpsActive || state.pdrActive) NeonColors.Emerald else NeonColors.Sky
+                                    color = if (state.lastMoveDirLabel != "IDLE") NeonColors.Amber else if (state.gpsActive || state.pdrActive) NeonColors.Emerald else NeonColors.Sky
                                 )
                             }
                             Row(
@@ -341,19 +384,35 @@ fun CombatHud(
                 )
             }
 
-            // 3. CENTER CROSSHAIR + TARGET ZONE LOCK + FLOATING HIT NUMBERS
+            // 3. CENTER CROSSHAIR + HITMARKER + TARGET ZONE LOCK + FLOATING HIT NUMBERS
             Box(modifier = Modifier.align(Alignment.Center)) {
                 val lockCol = when {
                     state.lockedTargetZone == HitZone.HEAD -> NeonColors.Amber
                     state.lockedTargetName != null -> NeonColors.Crimson
                     else -> Color(s.crosshairColorHex)
                 }
-                CrosshairGraphic(
-                    style = s.crosshairStyle,
-                    color = lockCol,
-                    isAds = state.isAds,
-                    sizeMult = s.crosshairSize
-                )
+                if (!(state.isAds && s.scopeOverlay)) {
+                    CrosshairGraphic(
+                        style = s.crosshairStyle,
+                        color = lockCol,
+                        isAds = state.isAds,
+                        sizeMult = s.crosshairSize
+                    )
+                }
+                if (hitmarkerVisible) {
+                    val hmCol = if (state.hitmarkerCrit) NeonColors.Amber else Color.White
+                    val hmScale = s.hitmarkerScale.coerceIn(0.6f, 1.6f)
+                    Canvas(modifier = Modifier.size((36f * hmScale).dp).align(Alignment.Center)) {
+                        val c = Offset(size.width / 2f, size.height / 2f)
+                        val inner = 4.dp.toPx() * hmScale
+                        val outer = 13.dp.toPx() * hmScale
+                        val stroke = (if (state.hitmarkerCrit) 3.0f else 2.2f).dp.toPx()
+                        drawLine(hmCol, Offset(c.x - outer, c.y - outer), Offset(c.x - inner, c.y - inner), stroke, cap = StrokeCap.Round)
+                        drawLine(hmCol, Offset(c.x + outer, c.y - outer), Offset(c.x + inner, c.y - inner), stroke, cap = StrokeCap.Round)
+                        drawLine(hmCol, Offset(c.x - outer, c.y + outer), Offset(c.x - inner, c.y + inner), stroke, cap = StrokeCap.Round)
+                        drawLine(hmCol, Offset(c.x + outer, c.y + outer), Offset(c.x + inner, c.y + inner), stroke, cap = StrokeCap.Round)
+                    }
+                }
 
                 if (state.lockedTargetName != null) {
                     Column(
@@ -496,6 +555,23 @@ fun CombatHud(
                 }
             }
 
+            // 4B. Optional 4-Way Walk / Strafe Pad (FWD / BACK / LEFT / RIGHT)
+            if (s.showMoveStick) {
+                val padAlign = if (s.leftHanded) Alignment.BottomEnd else Alignment.BottomStart
+                MovementDPad(
+                    accent = hudAccent,
+                    onStep = onMoveRelative,
+                    modifier = Modifier
+                        .align(padAlign)
+                        .alpha(hudAlpha)
+                        .padding(
+                            bottom = if (wide) 58.dp else 118.dp,
+                            start = if (s.leftHanded) 0.dp else 6.dp,
+                            end = if (s.leftHanded) 6.dp else 0.dp
+                        )
+                )
+            }
+
             // 5. COMBAT ACTION CLUSTER (Respects Left-Handed mode, Fire Button Style, Size, Opacity & Scale!)
             val fireAlign = if (s.leftHanded) Alignment.BottomStart else Alignment.BottomEnd
             val fireHAlign = if (s.leftHanded) Alignment.Start else Alignment.End
@@ -542,15 +618,47 @@ fun CombatHud(
                     }
                 }
 
+                val adsBadge = when (weapon) {
+                    WeaponId.LANCER_SNIPER -> "${(8f * s.scopeZoomMult).roundToInt()}X"
+                    WeaponId.CHRONO_DMR -> "${(4f * s.scopeZoomMult).roundToInt()}X"
+                    WeaponId.MK18_CARBINE -> "${(2f * s.scopeZoomMult).roundToInt()}X"
+                    else -> "ADS"
+                }
+
                 val actionContent: @Composable () -> Unit = {
-                    TacticalCircleBtn(
-                        label = if (weapon == WeaponId.LANCER_SNIPER) "8X" else "ADS",
-                        active = state.isAds,
-                        accent = hudAccent,
-                        onClick = onToggleAds,
-                        modifier = Modifier.testTag("ads_button")
-                    ) {
-                        Icon(Icons.Filled.GpsFixed, contentDescription = "Toggle ADS", tint = if (state.isAds) NeonColors.VoidBlack else hudAccent, modifier = Modifier.size(20.dp))
+                    if (s.holdToAds) {
+                        Column(
+                            modifier = Modifier
+                                .size(50.dp)
+                                .clip(CircleShape)
+                                .background(if (state.isAds) hudAccent else Color(0xCC071024))
+                                .border(1.5.dp, hudAccent.copy(alpha = if (state.isAds) 1f else 0.78f), CircleShape)
+                                .pointerInput(Unit) {
+                                    detectTapGestures(
+                                        onPress = {
+                                            if (!state.isAds) onToggleAds()
+                                            tryAwaitRelease()
+                                            onToggleAds()
+                                        }
+                                    )
+                                }
+                                .testTag("ads_button"),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.Center
+                        ) {
+                            Icon(Icons.Filled.GpsFixed, contentDescription = "Hold ADS", tint = if (state.isAds) NeonColors.VoidBlack else hudAccent, modifier = Modifier.size(20.dp))
+                            Text(adsBadge, fontFamily = MonoFont, fontSize = 8.sp, color = if (state.isAds) NeonColors.VoidBlack else Color.White)
+                        }
+                    } else {
+                        TacticalCircleBtn(
+                            label = adsBadge,
+                            active = state.isAds,
+                            accent = hudAccent,
+                            onClick = onToggleAds,
+                            modifier = Modifier.testTag("ads_button")
+                        ) {
+                            Icon(Icons.Filled.GpsFixed, contentDescription = "Toggle ADS", tint = if (state.isAds) NeonColors.VoidBlack else hudAccent, modifier = Modifier.size(20.dp))
+                        }
                     }
                     TacticalCircleBtn(
                         label = if (state.reloading) "RLD" else "$clip",
@@ -651,9 +759,10 @@ fun CombatHud(
                         items(WeaponId.entries) { wid ->
                             val owned = state.ownedWeapons.contains(wid) || state.settings.unlockAllPractice
                             val active = wid == weapon
+                            val barScale = s.weaponBarScale.coerceIn(0.8f, 1.3f)
                             Box(
                                 modifier = Modifier
-                                    .height(48.dp)
+                                    .height((48f * barScale).dp.coerceAtLeast(48.dp))
                                     .clip(RoundedCornerShape(10.dp))
                                     .background(
                                         when {
@@ -668,13 +777,13 @@ fun CombatHud(
                                         RoundedCornerShape(10.dp)
                                     )
                                     .clickable(enabled = owned) { onSelectWeapon(wid) }
-                                    .padding(horizontal = 10.dp),
+                                    .padding(horizontal = (10f * barScale).dp),
                                 contentAlignment = Alignment.Center
                             ) {
                                 Text(
                                     text = wid.shortName,
                                     fontFamily = DisplayFont,
-                                    fontSize = 11.sp,
+                                    fontSize = (11f * barScale).sp,
                                     color = if (active) wid.color else if (owned) NeonColors.TextPrimary else Color(0xB094A3B8)
                                 )
                             }
@@ -1066,32 +1175,281 @@ private fun CrosshairGraphic(style: CrosshairStyle, color: Color, isAds: Boolean
     }
 }
 
+/**
+ * Optional on-screen 4-way camera-relative Walk/Strafe D-Pad (FWD / BACK / LEFT / RIGHT).
+ * Every directional button preserves a >= 48dp accessible touch target.
+ */
 @Composable
-private fun ScopeOverlayView(weapon: WeaponId, isLocked: Boolean, isHead: Boolean) {
+private fun MovementDPad(
+    accent: Color,
+    onStep: (Float, Float) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Column(
+        modifier = modifier,
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(2.dp)
+    ) {
+        DPadButton(Icons.Filled.KeyboardArrowUp, "Step Forward", accent) { onStep(1f, 0f) }
+        Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+            DPadButton(Icons.Filled.KeyboardArrowLeft, "Strafe Left", accent) { onStep(0f, -1f) }
+            Spacer(Modifier.size(16.dp))
+            DPadButton(Icons.Filled.KeyboardArrowRight, "Strafe Right", accent) { onStep(0f, 1f) }
+        }
+        DPadButton(Icons.Filled.KeyboardArrowDown, "Step Backward", accent) { onStep(-1f, 0f) }
+    }
+}
+
+@Composable
+private fun DPadButton(
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    contentDesc: String,
+    accent: Color,
+    onClick: () -> Unit
+) {
+    Box(
+        modifier = Modifier
+            .size(48.dp)
+            .clip(CircleShape)
+            .background(Color(0x99071024))
+            .border(1.dp, accent.copy(alpha = 0.6f), CircleShape)
+            .clickable(onClick = onClick),
+        contentAlignment = Alignment.Center
+    ) {
+        Icon(icon, contentDescription = contentDesc, tint = Color.White, modifier = Modifier.size(22.dp))
+    }
+}
+
+/**
+ * Full per-weapon tactical optical scope overlay supporting all 9 weapons
+ * and every user-selected reticle override in Settings -> Scopes.
+ */
+@Composable
+fun ScopeOverlayView(
+    weapon: WeaponId,
+    reticleStyle: ScopeReticleStyle,
+    isLocked: Boolean,
+    isHead: Boolean,
+    targetDistM: Float,
+    heatLevel: Float,
+    hydraSpool: Float,
+    vignetteAlpha: Float,
+    zoomMult: Float
+) {
+    val effectiveStyle = if (reticleStyle == ScopeReticleStyle.AUTO) {
+        when (weapon) {
+            WeaponId.LANCER_SNIPER -> ScopeReticleStyle.MIL_DOT
+            WeaponId.CHRONO_DMR -> ScopeReticleStyle.DUPLEX
+            WeaponId.AETHER_PLASMA, WeaponId.NOVA_ARC -> ScopeReticleStyle.PLASMA_GRID
+            WeaponId.MK18_CARBINE -> ScopeReticleStyle.CHEVRON
+            WeaponId.VIPER_SMG -> ScopeReticleStyle.HOLO_BOX
+            else -> ScopeReticleStyle.AUTO
+        }
+    } else reticleStyle
+
     val ret = when {
         isHead -> NeonColors.Amber
         isLocked -> NeonColors.Crimson
         else -> weapon.color
     }
-    Canvas(modifier = Modifier.fillMaxSize()) {
+    val zoomLabel = when (weapon) {
+        WeaponId.LANCER_SNIPER -> "${(8f * zoomMult).roundToInt()}X RAIL · PIERCE"
+        WeaponId.CHRONO_DMR -> "${(4f * zoomMult).roundToInt()}X DMR · 3-BURST"
+        WeaponId.AETHER_PLASMA -> "${(2.5f * zoomMult).let { "%.1f".format(it) }}X PLASMA · ${(heatLevel * 100).toInt()}% HEAT"
+        WeaponId.NOVA_ARC -> "${(2.0f * zoomMult).let { "%.1f".format(it) }}X ARC · 3-CHAIN"
+        WeaponId.MK18_CARBINE -> "${(2.0f * zoomMult).let { "%.1f".format(it) }}X ACOG"
+        WeaponId.VIPER_SMG -> "HOLO 1.4X"
+        WeaponId.BREACHER_SHOTGUN -> "5-PELLET SPREAD"
+        WeaponId.HYDRA_CANNON -> "ROTARY · ${(hydraSpool * 100).toInt()}% RPM"
+        WeaponId.PULSE_BLASTER -> "REFLEX DOT"
+    }
+
+    Box(modifier = Modifier.fillMaxSize()) {
+        ScopeReticleCanvas(
+            weapon = weapon,
+            effectiveStyle = effectiveStyle,
+            retColor = ret,
+            heatLevel = heatLevel,
+            hydraSpool = hydraSpool,
+            vignetteAlpha = vignetteAlpha,
+            modifier = Modifier.fillMaxSize()
+        )
+        // Live rangefinder & optic spec pill tucked neatly below the reticle
+        val distText = if (isLocked && targetDistM > 0f) " · ${targetDistM.toInt()}M LOCK" else ""
+        Text(
+            text = "$zoomLabel$distText",
+            fontFamily = MonoFont,
+            fontSize = 10.sp,
+            color = ret,
+            modifier = Modifier
+                .align(Alignment.Center)
+                .offset(y = if (effectiveStyle == ScopeReticleStyle.MIL_DOT) 118.dp else 88.dp)
+                .background(Color(0xC0050A18), RoundedCornerShape(4.dp))
+                .padding(horizontal = 8.dp, vertical = 2.dp)
+        )
+    }
+}
+
+@Composable
+internal fun ScopeReticleCanvas(
+    weapon: WeaponId,
+    effectiveStyle: ScopeReticleStyle,
+    retColor: Color,
+    heatLevel: Float,
+    hydraSpool: Float,
+    vignetteAlpha: Float,
+    modifier: Modifier = Modifier
+) {
+    Canvas(modifier = modifier) {
         val c = Offset(size.width / 2f, size.height / 2f)
-        val r = minOf(size.width, size.height) * (if (weapon == WeaponId.LANCER_SNIPER) 0.42f else 0.28f)
-        if (weapon == WeaponId.LANCER_SNIPER) {
-            drawCircle(
-                brush = Brush.radialGradient(
-                    0.0f to Color.Transparent,
-                    0.72f to Color.Transparent,
-                    0.78f to Color(0xEE020612),
-                    1.0f to Color.Black,
-                    center = c,
-                    radius = r * 1.45f
-                )
+        val minDim = minOf(size.width, size.height)
+        val heavyScope = effectiveStyle == ScopeReticleStyle.MIL_DOT || effectiveStyle == ScopeReticleStyle.DUPLEX
+        val r = minDim * (if (heavyScope) 0.40f else 0.28f)
+        val vig = vignetteAlpha.coerceIn(0.20f, 1.0f)
+
+        // Outer lens vignette
+        drawCircle(
+            brush = Brush.radialGradient(
+                0.0f to Color.Transparent,
+                (if (heavyScope) 0.68f else 0.78f) to Color.Transparent,
+                (if (heavyScope) 0.76f else 0.90f) to Color(0xFF020612).copy(alpha = vig * (if (heavyScope) 0.94f else 0.55f)),
+                1.0f to Color.Black.copy(alpha = vig * (if (heavyScope) 1f else 0.65f)),
+                center = c,
+                radius = r * (if (heavyScope) 1.48f else 1.75f)
             )
-            drawCircle(ret.copy(alpha = 0.75f), radius = r, center = c, style = Stroke(2.5.dp.toPx()))
-            drawLine(Color.White.copy(alpha = 0.6f), Offset(c.x - r, c.y), Offset(c.x + r, c.y), strokeWidth = 1.4.dp.toPx())
-            drawLine(Color.White.copy(alpha = 0.6f), Offset(c.x, c.y - r), Offset(c.x, c.y + r), strokeWidth = 1.4.dp.toPx())
-        } else {
-            drawCircle(ret.copy(alpha = 0.55f), radius = r, center = c, style = Stroke(2.dp.toPx()))
+        )
+
+        val lineSoft = Color.White.copy(alpha = 0.65f)
+        when (effectiveStyle) {
+            ScopeReticleStyle.MIL_DOT -> {
+                drawCircle(retColor.copy(alpha = 0.85f), radius = r, center = c, style = Stroke(2.6.dp.toPx()))
+                drawCircle(Color.White.copy(alpha = 0.28f), radius = r * 0.92f, center = c, style = Stroke(1.dp.toPx()))
+                drawLine(lineSoft, Offset(c.x - r, c.y), Offset(c.x - 10.dp.toPx(), c.y), 1.4.dp.toPx())
+                drawLine(lineSoft, Offset(c.x + 10.dp.toPx(), c.y), Offset(c.x + r, c.y), 1.4.dp.toPx())
+                drawLine(lineSoft, Offset(c.x, c.y - r), Offset(c.x, c.y - 10.dp.toPx()), 1.4.dp.toPx())
+                drawLine(lineSoft, Offset(c.x, c.y + 10.dp.toPx()), Offset(c.x, c.y + r), 1.4.dp.toPx())
+                // Thick outer mil-posts
+                drawLine(Color.Black, Offset(c.x - r, c.y), Offset(c.x - r * 0.55f, c.y), 4.5.dp.toPx())
+                drawLine(Color.Black, Offset(c.x + r * 0.55f, c.y), Offset(c.x + r, c.y), 4.5.dp.toPx())
+                drawLine(Color.Black, Offset(c.x, c.y + r * 0.55f), Offset(c.x, c.y + r), 4.5.dp.toPx())
+                // Mil-dot stadia pips
+                for (i in 1..4) {
+                    val off = i * (r * 0.14f)
+                    drawCircle(retColor, 2.2.dp.toPx(), Offset(c.x - off, c.y))
+                    drawCircle(retColor, 2.2.dp.toPx(), Offset(c.x + off, c.y))
+                    drawCircle(retColor, 2.2.dp.toPx(), Offset(c.x, c.y + off))
+                    drawLine(lineSoft, Offset(c.x - 5.dp.toPx(), c.y + off), Offset(c.x + 5.dp.toPx(), c.y + off), 1.dp.toPx())
+                }
+                drawCircle(retColor, 3.dp.toPx(), c)
+            }
+            ScopeReticleStyle.DUPLEX -> {
+                drawCircle(retColor.copy(alpha = 0.72f), radius = r, center = c, style = Stroke(2.dp.toPx()))
+                // Diamond center framing marksman shots
+                val dm = Path().apply {
+                    moveTo(c.x, c.y - 14.dp.toPx())
+                    lineTo(c.x + 14.dp.toPx(), c.y)
+                    lineTo(c.x, c.y + 14.dp.toPx())
+                    lineTo(c.x - 14.dp.toPx(), c.y)
+                    close()
+                }
+                drawPath(dm, retColor, style = Stroke(1.8.dp.toPx()))
+                drawLine(lineSoft, Offset(c.x - r * 0.85f, c.y), Offset(c.x - 18.dp.toPx(), c.y), 1.5.dp.toPx())
+                drawLine(lineSoft, Offset(c.x + 18.dp.toPx(), c.y), Offset(c.x + r * 0.85f, c.y), 1.5.dp.toPx())
+                drawLine(lineSoft, Offset(c.x, c.y + 18.dp.toPx()), Offset(c.x, c.y + r * 0.85f), 1.5.dp.toPx())
+                // 3-round burst indicator dots
+                for (i in -1..1) {
+                    drawCircle(retColor, 2.4.dp.toPx(), Offset(c.x + i * 9.dp.toPx(), c.y + 24.dp.toPx()))
+                }
+                drawCircle(retColor, 2.6.dp.toPx(), c)
+            }
+            ScopeReticleStyle.PLASMA_GRID -> {
+                val frame = r * 0.92f
+                drawCircle(retColor.copy(alpha = 0.45f), radius = frame, center = c, style = Stroke(1.5.dp.toPx()))
+                // Curved live thermal/charge arcs left & right
+                val arcCol = if (heatLevel > 0.75f) NeonColors.Crimson else retColor
+                val arcRect = Size(frame * 1.72f, frame * 1.72f)
+                val arcTopLeft = Offset(c.x - frame * 0.86f, c.y - frame * 0.86f)
+                drawArc(Color.White.copy(alpha = 0.18f), 140f, 80f, false, arcTopLeft, arcRect, style = Stroke(3.dp.toPx(), cap = StrokeCap.Round))
+                drawArc(arcCol, 140f, 80f * heatLevel.coerceIn(0.12f, 1f), false, arcTopLeft, arcRect, style = Stroke(3.5.dp.toPx(), cap = StrokeCap.Round))
+                drawArc(Color.White.copy(alpha = 0.18f), -40f, 80f, false, arcTopLeft, arcRect, style = Stroke(3.dp.toPx(), cap = StrokeCap.Round))
+                drawArc(retColor, -40f, 80f * (if (weapon == WeaponId.NOVA_ARC) 1f else (1f - heatLevel).coerceIn(0.15f, 1f)), false, arcTopLeft, arcRect, style = Stroke(3.5.dp.toPx(), cap = StrokeCap.Round))
+                // Nova-Arc concentric Tesla rings
+                if (weapon == WeaponId.NOVA_ARC) {
+                    drawCircle(retColor.copy(alpha = 0.65f), 22.dp.toPx(), c, style = Stroke(1.6.dp.toPx()))
+                    drawCircle(retColor.copy(alpha = 0.40f), 40.dp.toPx(), c, style = Stroke(1.2.dp.toPx()))
+                }
+                // Grid ticks
+                drawLine(retColor, Offset(c.x - 18.dp.toPx(), c.y), Offset(c.x - 6.dp.toPx(), c.y), 2.dp.toPx())
+                drawLine(retColor, Offset(c.x + 6.dp.toPx(), c.y), Offset(c.x + 18.dp.toPx(), c.y), 2.dp.toPx())
+                drawLine(retColor, Offset(c.x, c.y - 18.dp.toPx()), Offset(c.x, c.y - 6.dp.toPx()), 2.dp.toPx())
+                drawLine(retColor, Offset(c.x, c.y + 6.dp.toPx()), Offset(c.x, c.y + 18.dp.toPx()), 2.dp.toPx())
+                drawCircle(Color.White, 2.5.dp.toPx(), c)
+            }
+            ScopeReticleStyle.CHEVRON -> {
+                // Classic ACOG 2X chevron + BDC drop ticks
+                drawCircle(retColor.copy(alpha = 0.50f), radius = r * 0.90f, center = c, style = Stroke(1.8.dp.toPx()))
+                val chev = Path().apply {
+                    moveTo(c.x - 12.dp.toPx(), c.y + 9.dp.toPx())
+                    lineTo(c.x, c.y - 2.dp.toPx())
+                    lineTo(c.x + 12.dp.toPx(), c.y + 9.dp.toPx())
+                }
+                drawPath(chev, retColor, style = Stroke(2.8.dp.toPx(), cap = StrokeCap.Round))
+                drawLine(lineSoft, Offset(c.x, c.y + 10.dp.toPx()), Offset(c.x, c.y + 44.dp.toPx()), 1.4.dp.toPx())
+                listOf(18f, 28f, 38f).forEachIndexed { i, dy ->
+                    val halfW = (10f - i * 2f).dp.toPx()
+                    drawLine(lineSoft, Offset(c.x - halfW, c.y + dy.dp.toPx()), Offset(c.x + halfW, c.y + dy.dp.toPx()), 1.4.dp.toPx())
+                }
+            }
+            ScopeReticleStyle.HOLO_BOX -> {
+                // EOTech holographic box sight
+                val bw = r * 0.72f
+                val bh = r * 0.56f
+                drawRect(retColor.copy(alpha = 0.65f), Offset(c.x - bw, c.y - bh), Size(bw * 2f, bh * 2f), style = Stroke(2.dp.toPx()))
+                val holoR = 26.dp.toPx()
+                drawCircle(retColor, holoR, c, style = Stroke(2.2.dp.toPx()))
+                drawLine(retColor, Offset(c.x - holoR - 8.dp.toPx(), c.y), Offset(c.x - holoR + 4.dp.toPx(), c.y), 2.2.dp.toPx())
+                drawLine(retColor, Offset(c.x + holoR - 4.dp.toPx(), c.y), Offset(c.x + holoR + 8.dp.toPx(), c.y), 2.2.dp.toPx())
+                drawLine(retColor, Offset(c.x, c.y - holoR - 8.dp.toPx()), Offset(c.x, c.y - holoR + 4.dp.toPx()), 2.2.dp.toPx())
+                drawLine(retColor, Offset(c.x, c.y + holoR - 4.dp.toPx()), Offset(c.x, c.y + holoR + 8.dp.toPx()), 2.2.dp.toPx())
+                drawCircle(retColor, 3.dp.toPx(), c)
+            }
+            ScopeReticleStyle.AUTO -> {
+                when (weapon) {
+                    WeaponId.BREACHER_SHOTGUN -> {
+                        // Wide tactical ghost-ring representing exact 5-pellet cone!
+                        val sr = r * 0.66f
+                        drawCircle(retColor.copy(alpha = 0.75f), sr, c, style = Stroke(2.6.dp.toPx()))
+                        val spreadPx = sr * 0.58f
+                        drawCircle(retColor, 3.dp.toPx(), c)
+                        drawCircle(retColor, 2.5.dp.toPx(), Offset(c.x - spreadPx, c.y - spreadPx * 0.65f))
+                        drawCircle(retColor, 2.5.dp.toPx(), Offset(c.x + spreadPx, c.y - spreadPx * 0.65f))
+                        drawCircle(retColor, 2.5.dp.toPx(), Offset(c.x - spreadPx * 0.72f, c.y + spreadPx * 0.75f))
+                        drawCircle(retColor, 2.5.dp.toPx(), Offset(c.x + spreadPx * 0.72f, c.y + spreadPx * 0.75f))
+                    }
+                    WeaponId.HYDRA_CANNON -> {
+                        // Heavy rotary suppression ring + live spool arc!
+                        val hr = r * 0.78f
+                        drawCircle(Color.White.copy(alpha = 0.25f), hr, c, style = Stroke(3.dp.toPx()))
+                        drawArc(retColor, -90f, 360f * hydraSpool.coerceIn(0.08f, 1f), false, Offset(c.x - hr, c.y - hr), Size(hr * 2f, hr * 2f), style = Stroke(4.dp.toPx(), cap = StrokeCap.Round))
+                        drawLine(retColor, Offset(c.x - 14.dp.toPx(), c.y), Offset(c.x + 14.dp.toPx(), c.y), 2.dp.toPx())
+                        drawLine(retColor, Offset(c.x, c.y - 14.dp.toPx()), Offset(c.x, c.y + 14.dp.toPx()), 2.dp.toPx())
+                    }
+                    else -> {
+                        // MX-9 Reflex dot optic with crisp corner brackets
+                        val br = r * 0.54f
+                        val len = 14.dp.toPx()
+                        drawLine(retColor, Offset(c.x - br, c.y - br), Offset(c.x - br + len, c.y - br), 2.4.dp.toPx())
+                        drawLine(retColor, Offset(c.x - br, c.y - br), Offset(c.x - br, c.y - br + len), 2.4.dp.toPx())
+                        drawLine(retColor, Offset(c.x + br, c.y - br), Offset(c.x + br - len, c.y - br), 2.4.dp.toPx())
+                        drawLine(retColor, Offset(c.x + br, c.y - br), Offset(c.x + br, c.y - br + len), 2.4.dp.toPx())
+                        drawLine(retColor, Offset(c.x - br, c.y + br), Offset(c.x - br + len, c.y + br), 2.4.dp.toPx())
+                        drawLine(retColor, Offset(c.x - br, c.y + br), Offset(c.x - br, c.y + br - len), 2.4.dp.toPx())
+                        drawLine(retColor, Offset(c.x + br, c.y + br), Offset(c.x + br - len, c.y + br), 2.4.dp.toPx())
+                        drawLine(retColor, Offset(c.x + br, c.y + br), Offset(c.x + br, c.y + br - len), 2.4.dp.toPx())
+                        drawCircle(retColor, 3.6.dp.toPx(), c)
+                    }
+                }
+            }
         }
     }
 }

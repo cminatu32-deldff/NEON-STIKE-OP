@@ -4,6 +4,7 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -24,6 +25,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.DirectionsWalk
 import androidx.compose.material.icons.filled.Explore
 import androidx.compose.material.icons.filled.GpsFixed
 import androidx.compose.material.icons.filled.RestartAlt
@@ -59,11 +61,15 @@ import com.example.model.GameSettings
 import com.example.model.GameUiState
 import com.example.model.HitSoundStyle
 import com.example.model.OrientationMode
+import com.example.model.ScopeReticleStyle
+import com.example.model.WeaponId
 import com.example.ui.theme.DisplayFont
 import com.example.ui.theme.MonoFont
 import com.example.ui.theme.NeonColors
 
 private enum class SettingsTab(val label: String) {
+    CAMERA("CAMERA"),
+    SCOPES("SCOPES & GUNS"),
     CONTROLS("CONTROLS"),
     UI_HUD("UI & HUD"),
     AUDIO_FX("AUDIO & FX")
@@ -97,7 +103,7 @@ fun SettingsSheet(
 ) {
     val settings = state.settings
     val accent = Color(settings.accentColorHex)
-    var tab by remember { mutableStateOf(SettingsTab.UI_HUD) }
+    var tab by remember { mutableStateOf(SettingsTab.CAMERA) }
 
     Box(
         modifier = Modifier
@@ -127,7 +133,7 @@ fun SettingsSheet(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
-                        text = "AR SETTINGS & FULL UI CONTROL",
+                        text = "FULL CUSTOMIZATION STUDIO",
                         fontFamily = DisplayFont,
                         fontSize = 18.sp,
                         fontWeight = FontWeight.Bold,
@@ -138,21 +144,23 @@ fun SettingsSheet(
                     }
                 }
 
-                // Segmented Tab Bar
+                // Scrollable 5-Tab Segmented Strip
                 Row(
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     SettingsTab.entries.forEach { t ->
                         val active = tab == t
                         Box(
                             modifier = Modifier
-                                .weight(1f)
                                 .height(48.dp)
                                 .clip(RoundedCornerShape(10.dp))
                                 .background(if (active) accent.copy(alpha = 0.22f) else NeonColors.CardDark)
                                 .border(if (active) 1.5.dp else 1.dp, if (active) accent else NeonColors.BorderDim, RoundedCornerShape(10.dp))
                                 .clickable { tab = t }
+                                .padding(horizontal = 14.dp)
                                 .testTag("settings_tab_${t.name.lowercase()}"),
                             contentAlignment = Alignment.Center
                         ) {
@@ -161,7 +169,8 @@ fun SettingsSheet(
                                 fontFamily = DisplayFont,
                                 fontSize = 12.sp,
                                 fontWeight = FontWeight.Bold,
-                                color = if (active) accent else NeonColors.TextSecondary
+                                color = if (active) accent else NeonColors.TextSecondary,
+                                maxLines = 1
                             )
                         }
                     }
@@ -175,8 +184,7 @@ fun SettingsSheet(
                     verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
                     when (tab) {
-                        SettingsTab.CONTROLS -> {
-                            // Live Sensor Diagnostic Pills (Gyro + GPS)
+                        SettingsTab.CAMERA -> {
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -184,16 +192,23 @@ fun SettingsSheet(
                                 SensorPill(
                                     icon = Icons.Filled.Explore,
                                     label = "GYRO",
-                                    value = if (state.motionSensorReady) state.sensorLabel else "FALLBACK / WAIT",
+                                    value = if (state.motionSensorReady) state.sensorLabel else "WAIT",
                                     ok = state.motionSensorReady,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                SensorPill(
+                                    icon = Icons.Filled.DirectionsWalk,
+                                    label = "4-WAY PDR",
+                                    value = "${state.pdrSteps}st · ${state.lastMoveDirLabel}",
+                                    ok = state.pdrActive,
                                     modifier = Modifier.weight(1f)
                                 )
                                 SensorPill(
                                     icon = Icons.Filled.GpsFixed,
                                     label = "GPS",
                                     value = if (state.gpsActive) {
-                                        if (state.gpsAccuracyM > 0f) "ACTIVE ±${state.gpsAccuracyM.toInt()}m" else "ACTIVE"
-                                    } else "WAITING FIX",
+                                        if (state.gpsAccuracyM > 0f) "±${state.gpsAccuracyM.toInt()}m" else "OK"
+                                    } else "NO FIX",
                                     ok = state.gpsActive,
                                     modifier = Modifier.weight(1f)
                                 )
@@ -202,11 +217,165 @@ fun SettingsSheet(
                             OutlinedButton(
                                 onClick = onRecenter,
                                 shape = RoundedCornerShape(10.dp),
-                                modifier = Modifier.fillMaxWidth().height(48.dp)
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(48.dp)
+                                    .testTag("settings_recenter_button")
                             ) {
-                                Text("RECENTER GYROSCOPE / COMPASS VIEW", fontFamily = DisplayFont, fontSize = 12.sp, color = accent)
+                                Text("RECENTER REAL-LIFE CAMERA DIRECTION", fontFamily = DisplayFont, fontSize = 12.sp, color = accent)
                             }
 
+                            SectionLabel("REAL-LIFE CAMERA LOCK", accent)
+                            ToggleRow("True 1:1 AR Phone Rotation Lock", settings.trueArLock, accent) { v ->
+                                onUpdate { it.copy(trueArLock = v) }
+                            }
+                            ToggleRow("Live Rear AR Camera (Real Phones)", settings.cameraEnabled, accent) { v ->
+                                onUpdate { it.copy(cameraEnabled = v) }
+                            }
+                            ToggleRow("Adaptive Env Lighting & AI", settings.adaptiveEnvEnabled, accent) { v ->
+                                onUpdate { it.copy(adaptiveEnvEnabled = v) }
+                            }
+                            ToggleRow("Auto-Scale 3D Quality (60 FPS Lock)", settings.autoQualityEnabled, accent) { v ->
+                                onUpdate { it.copy(autoQualityEnabled = v) }
+                            }
+
+                            SliderRow("Camera Visor Tint", settings.cameraScrimAlpha, 0f..0.65f, accent, suffix = "%") { v ->
+                                onUpdate { it.copy(cameraScrimAlpha = v) }
+                            }
+                            SliderRow("Gyro Response Smoothing", settings.gyroSmoothing, 0.1f..0.95f, accent, suffix = "%") { v ->
+                                onUpdate { it.copy(gyroSmoothing = v) }
+                            }
+                            SliderRow("Camera Yaw Fine-Trim", settings.cameraYawTrimDeg, -45f..45f, accent, suffix = "°") { v ->
+                                onUpdate { it.copy(cameraYawTrimDeg = v) }
+                            }
+
+                            SectionLabel("REAL-LIFE 4-WAY WALKING (FWD / BACK / LEFT / RIGHT)", accent)
+                            ToggleRow("4-Way Footstep Walk Tracking (PDR)", settings.pdrWalkEnabled, accent) { v ->
+                                onUpdate { it.copy(pdrWalkEnabled = v) }
+                            }
+                            ToggleRow("On-Screen 4-Way Walk / Strafe Pad", settings.showMoveStick, accent) { v ->
+                                onUpdate { it.copy(showMoveStick = v) }
+                            }
+                            SliderRow("Step Distance Scale", settings.stepStrideScale, 0.5f..2.0f, accent, suffix = "x") { v ->
+                                onUpdate { it.copy(stepStrideScale = v) }
+                            }
+                            SliderRow("Step Trigger Sensitivity", settings.stepSensitivity, 0.5f..2.0f, accent, suffix = "x") { v ->
+                                onUpdate { it.copy(stepSensitivity = v) }
+                            }
+                        }
+
+                        SettingsTab.SCOPES -> {
+                            // Live Scope Optic Preview Box
+                            val previewWeapon = state.selectedWeapon
+                            val effectiveStyle = if (settings.scopeReticleStyle == ScopeReticleStyle.AUTO) {
+                                when (previewWeapon) {
+                                    WeaponId.LANCER_SNIPER -> ScopeReticleStyle.MIL_DOT
+                                    WeaponId.CHRONO_DMR -> ScopeReticleStyle.DUPLEX
+                                    WeaponId.AETHER_PLASMA, WeaponId.NOVA_ARC -> ScopeReticleStyle.PLASMA_GRID
+                                    WeaponId.MK18_CARBINE -> ScopeReticleStyle.CHEVRON
+                                    WeaponId.VIPER_SMG -> ScopeReticleStyle.HOLO_BOX
+                                    else -> ScopeReticleStyle.AUTO
+                                }
+                            } else settings.scopeReticleStyle
+
+                            Surface(
+                                color = Color(0xFF040814),
+                                shape = RoundedCornerShape(12.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(140.dp)
+                                    .border(1.dp, previewWeapon.color.copy(alpha = 0.6f), RoundedCornerShape(12.dp))
+                            ) {
+                                Box(modifier = Modifier.fillMaxSize()) {
+                                    ScopeReticleCanvas(
+                                        weapon = previewWeapon,
+                                        effectiveStyle = effectiveStyle,
+                                        retColor = previewWeapon.color,
+                                        heatLevel = 0.42f,
+                                        hydraSpool = 0.72f,
+                                        vignetteAlpha = settings.scopeVignetteAlpha,
+                                        modifier = Modifier.fillMaxSize()
+                                    )
+                                    Text(
+                                        text = "${previewWeapon.shortName} · ${settings.scopeReticleStyle.label.uppercase()}",
+                                        fontFamily = MonoFont,
+                                        fontSize = 9.sp,
+                                        color = previewWeapon.color,
+                                        modifier = Modifier
+                                            .align(Alignment.TopStart)
+                                            .padding(10.dp)
+                                            .background(Color(0xCC050A18), RoundedCornerShape(4.dp))
+                                            .padding(horizontal = 6.dp, vertical = 2.dp)
+                                    )
+                                }
+                            }
+
+                            SectionLabel("OPTIC RETICLE OVERRIDE", accent)
+                            val styles = ScopeReticleStyle.entries
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                                styles.take(3).forEach { rs ->
+                                    ChipChoice(
+                                        label = rs.label.substringBefore(" "),
+                                        active = settings.scopeReticleStyle == rs,
+                                        accent = accent,
+                                        onClick = { onUpdate { it.copy(scopeReticleStyle = rs) } },
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                }
+                            }
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                                styles.drop(3).forEach { rs ->
+                                    ChipChoice(
+                                        label = rs.label.substringBefore(" "),
+                                        active = settings.scopeReticleStyle == rs,
+                                        accent = accent,
+                                        onClick = { onUpdate { it.copy(scopeReticleStyle = rs) } },
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                }
+                            }
+
+                            ToggleRow("ADS Scope Optics Overlay", settings.scopeOverlay, accent) { v ->
+                                onUpdate { it.copy(scopeOverlay = v) }
+                            }
+                            ToggleRow("Hold-to-ADS (Release to Unscope)", settings.holdToAds, accent) { v ->
+                                onUpdate { it.copy(holdToAds = v) }
+                            }
+                            ToggleRow("Scope Breathing Sway", settings.scopeBreathSway, accent) { v ->
+                                onUpdate { it.copy(scopeBreathSway = v) }
+                            }
+                            SliderRow("Scope Zoom Multiplier", settings.scopeZoomMult, 0.7f..1.6f, accent, suffix = "x") { v ->
+                                onUpdate { it.copy(scopeZoomMult = v) }
+                            }
+                            SliderRow("Scope Vignette Darkness", settings.scopeVignetteAlpha, 0.25f..1.0f, accent, suffix = "%") { v ->
+                                onUpdate { it.copy(scopeVignetteAlpha = v) }
+                            }
+
+                            SectionLabel("GUN MECHANICS & VIEWMODEL", accent)
+                            ToggleRow("Auto-Fire When Locked on Target", settings.autoFireOnLock, accent) { v ->
+                                onUpdate { it.copy(autoFireOnLock = v) }
+                            }
+                            ToggleRow("Auto-Reload Empty Magazine", settings.autoReload, accent) { v ->
+                                onUpdate { it.copy(autoReload = v) }
+                            }
+                            ToggleRow("Muzzle Flash Glow", settings.muzzleFlashEnabled, accent) { v ->
+                                onUpdate { it.copy(muzzleFlashEnabled = v) }
+                            }
+                            ToggleRow("3D Glowing Bullet Tracers", settings.bulletTracers, accent) { v ->
+                                onUpdate { it.copy(bulletTracers = v) }
+                            }
+                            SliderRow("Gun Model Scale", settings.weaponScale, 0.75f..1.35f, accent, suffix = "x") { v ->
+                                onUpdate { it.copy(weaponScale = v) }
+                            }
+                            SliderRow("Gun Hip Offset X", settings.weaponHipOffsetX, -0.12f..0.12f, accent, suffix = "") { v ->
+                                onUpdate { it.copy(weaponHipOffsetX = v) }
+                            }
+                            SliderRow("Gun Hip Offset Y", settings.weaponHipOffsetY, -0.12f..0.12f, accent, suffix = "") { v ->
+                                onUpdate { it.copy(weaponHipOffsetY = v) }
+                            }
+                        }
+
+                        SettingsTab.CONTROLS -> {
                             SectionLabel("SCREEN ORIENTATION", accent)
                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
                                 OrientationMode.entries.forEach { mode ->
@@ -220,6 +389,9 @@ fun SettingsSheet(
                                 }
                             }
 
+                            ToggleRow("World-Locked Gyroscope Aim", settings.gyroEnabled, accent) { v ->
+                                onUpdate { it.copy(gyroEnabled = v) }
+                            }
                             SliderRow("Gyroscope Sensitivity", settings.gyroSensitivity, 0.3f..2.4f, accent) { v ->
                                 onUpdate { it.copy(gyroSensitivity = v) }
                             }
@@ -229,42 +401,24 @@ fun SettingsSheet(
                             SliderRow("ADS Aim Sensitivity", settings.adsSensitivity, 0.2f..1.5f, accent) { v ->
                                 onUpdate { it.copy(adsSensitivity = v) }
                             }
-                            SliderRow("Sniper Scope Sensitivity", settings.scopeSensitivity, 0.15f..1.2f, accent) { v ->
+                            SliderRow("Sniper / DMR Scope Sensitivity", settings.scopeSensitivity, 0.15f..1.2f, accent) { v ->
                                 onUpdate { it.copy(scopeSensitivity = v) }
                             }
-                            SliderRow("Camera FOV", settings.fov, 48f..82f, accent, suffix = "°") { v ->
+                            SliderRow("Camera FOV", settings.fov, 48f..84f, accent, suffix = "°") { v ->
                                 onUpdate { it.copy(fov = v) }
-                            }
-
-                            ToggleRow("World-Locked Gyroscope Aim", settings.gyroEnabled, accent) { v ->
-                                onUpdate { it.copy(gyroEnabled = v) }
-                            }
-                            ToggleRow("6DoF Real-World Walk (PDR Steps)", settings.pdrWalkEnabled, accent) { v ->
-                                onUpdate { it.copy(pdrWalkEnabled = v) }
-                            }
-                            ToggleRow("Adaptive Camera Environment Lighting & AI", settings.adaptiveEnvEnabled, accent) { v ->
-                                onUpdate { it.copy(adaptiveEnvEnabled = v) }
-                            }
-                            ToggleRow("Auto-Scale 3D Quality (60 FPS Lock)", settings.autoQualityEnabled, accent) { v ->
-                                onUpdate { it.copy(autoQualityEnabled = v) }
                             }
                             SliderRow("Drone Physics Agility", settings.dronePhysicsIntensity, 0.5f..1.6f, accent, suffix = "x") { v ->
                                 onUpdate { it.copy(dronePhysicsIntensity = v) }
                             }
+
                             ToggleRow("Invert Vertical Look (Y-Axis)", settings.invertY, accent) { v ->
                                 onUpdate { it.copy(invertY = v) }
                             }
                             ToggleRow("Left-Handed Controls (Fire on Left)", settings.leftHanded, accent) { v ->
                                 onUpdate { it.copy(leftHanded = v) }
                             }
-                            ToggleRow("Live Rear AR Camera (Real Phones)", settings.cameraEnabled, accent) { v ->
-                                onUpdate { it.copy(cameraEnabled = v) }
-                            }
                             ToggleRow("Auto-Collect Nearby Ground Loot", settings.autoCollect, accent) { v ->
                                 onUpdate { it.copy(autoCollect = v) }
-                            }
-                            ToggleRow("Auto-Reload Empty Mag", settings.autoReload, accent) { v ->
-                                onUpdate { it.copy(autoReload = v) }
                             }
                             ToggleRow("Unlock All 9 Guns (Practice)", settings.unlockAllPractice, accent) { v ->
                                 onUpdate { it.copy(unlockAllPractice = v) }
@@ -272,7 +426,6 @@ fun SettingsSheet(
                         }
 
                         SettingsTab.UI_HUD -> {
-                            // Live Mini Preview Strip
                             Surface(
                                 color = Color(0xFF060B18),
                                 shape = RoundedCornerShape(12.dp),
@@ -354,6 +507,9 @@ fun SettingsSheet(
                             SliderRow("UI Scale", settings.uiScale, 0.80f..1.20f, accent, suffix = "%") { v ->
                                 onUpdate { it.copy(uiScale = v) }
                             }
+                            SliderRow("Weapon Bar Scale", settings.weaponBarScale, 0.85f..1.25f, accent, suffix = "%") { v ->
+                                onUpdate { it.copy(weaponBarScale = v) }
+                            }
                             SliderRow("HUD Opacity", settings.hudOpacity, 0.40f..1.0f, accent, suffix = "%") { v ->
                                 onUpdate { it.copy(hudOpacity = v) }
                             }
@@ -416,11 +572,14 @@ fun SettingsSheet(
                             ToggleRow("Haptic Recoil Feedback", settings.hapticsEnabled, accent) { v ->
                                 onUpdate { it.copy(hapticsEnabled = v) }
                             }
-                            ToggleRow("3D Glowing Bullet Tracers", settings.bulletTracers, accent) { v ->
-                                onUpdate { it.copy(bulletTracers = v) }
+                            SliderRow("Hitmarker X Scale", settings.hitmarkerScale, 0.6f..1.6f, accent, suffix = "x") { v ->
+                                onUpdate { it.copy(hitmarkerScale = v) }
                             }
-                            ToggleRow("ADS Scope Optics", settings.scopeOverlay, accent) { v ->
-                                onUpdate { it.copy(scopeOverlay = v) }
+                            SliderRow("Screen Shake Intensity", settings.screenShakeMult, 0f..1.6f, accent, suffix = "x") { v ->
+                                onUpdate { it.copy(screenShakeMult = v) }
+                            }
+                            SliderRow("Damage Flash Vignette", settings.damageFlashAlpha, 0f..1.0f, accent, suffix = "%") { v ->
+                                onUpdate { it.copy(damageFlashAlpha = v) }
                             }
                         }
                     }
@@ -445,14 +604,14 @@ private fun SensorPill(
             .clip(RoundedCornerShape(10.dp))
             .background(Color(0xFF0A1326))
             .border(1.dp, col.copy(alpha = 0.55f), RoundedCornerShape(10.dp))
-            .padding(horizontal = 10.dp, vertical = 8.dp),
+            .padding(horizontal = 8.dp, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(8.dp)
+        horizontalArrangement = Arrangement.spacedBy(6.dp)
     ) {
-        Icon(icon, contentDescription = label, tint = col, modifier = Modifier.size(18.dp))
+        Icon(icon, contentDescription = label, tint = col, modifier = Modifier.size(16.dp))
         Column {
             Text(label, fontFamily = MonoFont, fontSize = 8.sp, color = NeonColors.TextSecondary)
-            Text(value, fontFamily = DisplayFont, fontSize = 10.sp, fontWeight = FontWeight.Bold, color = col, maxLines = 1)
+            Text(value, fontFamily = DisplayFont, fontSize = 9.sp, fontWeight = FontWeight.Bold, color = col, maxLines = 1)
         }
     }
 }
@@ -467,7 +626,7 @@ private fun ColorSwatchRow(
         modifier = Modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.SpaceBetween
     ) {
-        palette.forEach { (hex, name) ->
+        palette.forEach { (hex, _) ->
             val selected = hex == selectedHex
             Box(
                 modifier = Modifier

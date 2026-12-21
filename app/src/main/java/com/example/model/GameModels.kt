@@ -225,6 +225,15 @@ enum class HitSoundStyle(val label: String) {
     HEAVY("Heavy")
 }
 
+enum class ScopeReticleStyle(val label: String) {
+    AUTO("Weapon Auto"),
+    MIL_DOT("Mil-Dot 8X"),
+    CHEVRON("ACOG Chevron"),
+    DUPLEX("Duplex 4X"),
+    HOLO_BOX("Holo Box"),
+    PLASMA_GRID("Plasma Grid")
+}
+
 enum class LootType(
     val label: String,
     val shortLabel: String,
@@ -290,7 +299,28 @@ data class GameSettings(
     val pdrWalkEnabled: Boolean = true,
     val adaptiveEnvEnabled: Boolean = true,
     val autoQualityEnabled: Boolean = true,
-    val dronePhysicsIntensity: Float = 1.0f
+    val dronePhysicsIntensity: Float = 1.0f,
+    // Full Camera, 4-Way Movement, Scope & Gun Customization
+    val trueArLock: Boolean = true,
+    val stepStrideScale: Float = 1.0f,
+    val stepSensitivity: Float = 1.0f,
+    val gyroSmoothing: Float = 0.45f,
+    val cameraYawTrimDeg: Float = 0f,
+    val cameraScrimAlpha: Float = 0.22f,
+    val scopeReticleStyle: ScopeReticleStyle = ScopeReticleStyle.AUTO,
+    val scopeZoomMult: Float = 1.0f,
+    val scopeVignetteAlpha: Float = 0.88f,
+    val scopeBreathSway: Boolean = true,
+    val holdToAds: Boolean = false,
+    val autoFireOnLock: Boolean = false,
+    val muzzleFlashEnabled: Boolean = true,
+    val weaponScale: Float = 1.0f,
+    val weaponHipOffsetX: Float = 0.0f,
+    val weaponHipOffsetY: Float = 0.0f,
+    val hitmarkerScale: Float = 1.0f,
+    val screenShakeMult: Float = 1.0f,
+    val damageFlashAlpha: Float = 0.65f,
+    val weaponBarScale: Float = 1.0f
 )
 
 data class Vec3(val x: Float, val y: Float, val z: Float)
@@ -530,6 +560,8 @@ data class GameUiState(
     val walkingSpeedMps: Float = 0f,
     val pdrSteps: Int = 0,
     val pdrActive: Boolean = false,
+    val lastMoveDirLabel: String = "IDLE",
+    val hydraSpoolFrac: Float = 0f,
     val envProfile: EnvironmentProfile = EnvironmentProfile(),
     val qualityTier: QualityTier = QualityTier.HIGH,
     val fpsEstimate: Int = 60,

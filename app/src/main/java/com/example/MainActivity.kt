@@ -87,10 +87,10 @@ class MainActivity : ComponentActivity() {
         locationTracker = ArLocationTracker(this) { eastDelta, southDelta, acc, speed, step ->
             gameViewModel.updateGpsMovement(eastDelta, southDelta, acc, speed, step)
         }
-        // Connect real-world footsteps (6DoF PDR) directly to player 3D position!
-        sensorTracker.onStepDetected = { dx, dz, stepM, speedMps ->
+        // Connect real-world 4-way footsteps (FWD/BACK/LEFT/RIGHT PDR) directly to player 3D position!
+        sensorTracker.onStepDetected = { dx, dz, stepM, speedMps, dirLabel ->
             runOnUiThread {
-                gameViewModel.updatePdrStep(dx, dz, stepM, speedMps)
+                gameViewModel.updatePdrStep(dx, dz, stepM, speedMps, dirLabel)
             }
         }
         gameViewModel.onOrientationChanged = { mode ->
@@ -204,7 +204,13 @@ private fun NeonStrikeApp(
         requestPermissionsNow()
         while (true) {
             val status = sensorTracker.getSensorStatus()
-            viewModel.updateSensorStatus(status.motionReady, status.compassReady, status.sensorLabel, status.pdrReady)
+            viewModel.updateSensorStatus(
+                status.motionReady,
+                status.compassReady,
+                status.sensorLabel,
+                status.pdrReady,
+                status.lastMoveDir
+            )
             viewModel.updateEnvironmentProfile(environmentAdapter.profile)
             delay(250L)
         }
@@ -216,14 +222,24 @@ private fun NeonStrikeApp(
 
     LaunchedEffect(
         state.settings.gyroEnabled,
+        state.settings.trueArLock,
         state.settings.gyroSensitivity,
+        state.settings.gyroSmoothing,
+        state.settings.cameraYawTrimDeg,
         state.settings.invertY,
-        state.settings.pdrWalkEnabled
+        state.settings.pdrWalkEnabled,
+        state.settings.stepStrideScale,
+        state.settings.stepSensitivity
     ) {
         sensorTracker.gyroEnabled = state.settings.gyroEnabled
+        sensorTracker.trueArLock = state.settings.trueArLock
         sensorTracker.gyroSensitivity = state.settings.gyroSensitivity
+        sensorTracker.gyroSmoothing = state.settings.gyroSmoothing
+        sensorTracker.cameraYawTrimDeg = state.settings.cameraYawTrimDeg
         sensorTracker.invertY = state.settings.invertY
         sensorTracker.pdrEnabled = state.settings.pdrWalkEnabled
+        sensorTracker.stepStrideScale = state.settings.stepStrideScale
+        sensorTracker.stepSensitivity = state.settings.stepSensitivity
     }
 
     BackHandler(enabled = state.showSettings || state.showMap || state.showArmoryInBuy || (state.phase != ScreenPhase.TITLE && state.phase != ScreenPhase.BOOT)) {
@@ -320,8 +336,9 @@ private fun NeonStrikeApp(
                 factory = { previewView },
                 modifier = Modifier.fillMaxSize()
             )
-            // Subtle adaptive visor tint reacting to bright daylight vs dark neon room
-            val scrimAlpha = (0.18f + (1f - state.envProfile.brightness) * 0.12f).coerceIn(0.12f, 0.34f)
+            // Customizable visor scrim tint reacting to bright daylight vs dark neon room
+            val baseScrim = state.settings.cameraScrimAlpha.coerceIn(0f, 0.65f)
+            val scrimAlpha = (baseScrim + (1f - state.envProfile.brightness) * 0.08f).coerceIn(0f, 0.72f)
             Box(
                 modifier = Modifier
                     .fillMaxSize()
@@ -402,6 +419,7 @@ private fun NeonStrikeApp(
             ScreenPhase.BUY_PHASE, ScreenPhase.PLAYING -> CombatHud(
                 state = state,
                 onAimDrag = { dx, dy -> sensorTracker.nudgeAim(dx, dy, 1.0f) },
+                onMoveRelative = viewModel::movePlayerRelative,
                 onFireStart = viewModel::onFireStart,
                 onFireEnd = viewModel::onFireEnd,
                 onToggleAds = viewModel::toggleAds,

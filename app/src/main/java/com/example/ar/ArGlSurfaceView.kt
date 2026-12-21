@@ -103,7 +103,13 @@ data class RenderSceneSnapshot(
     val gridOpacity: Float = 0.45f,
     val envProfile: EnvironmentProfile = EnvironmentProfile(),
     val adaptiveEnvEnabled: Boolean = true,
-    val autoQualityEnabled: Boolean = true
+    val autoQualityEnabled: Boolean = true,
+    val scopeZoomMult: Float = 1.0f,
+    val scopeBreathSway: Boolean = true,
+    val muzzleFlashEnabled: Boolean = true,
+    val weaponScale: Float = 1.0f,
+    val weaponHipOffsetX: Float = 0.0f,
+    val weaponHipOffsetY: Float = 0.0f
 )
 
 /**
@@ -546,9 +552,16 @@ class NeonArRenderer(
         Matrix.perspectiveM(projMatrix, 0, currentFov, aspect, 0.08f, 180f)
     }
 
-    fun triggerFireFx(weapon: WeaponId, hitPoint: Vec3?, chainTargets: List<Vec3> = emptyList()) {
+    fun triggerFireFx(
+        weapon: WeaponId,
+        hitPoint: Vec3?,
+        chainTargets: List<Vec3> = emptyList(),
+        extraHits: List<Vec3> = emptyList()
+    ) {
         recoilAmount = min(1f, recoilAmount + weapon.recoil)
-        muzzleFlashTimer = if (weapon == WeaponId.HYDRA_CANNON || weapon == WeaponId.VIPER_SMG) 0.055f else 0.08f
+        muzzleFlashTimer = if (snapshot.muzzleFlashEnabled) {
+            if (weapon == WeaponId.HYDRA_CANNON || weapon == WeaponId.VIPER_SMG) 0.055f else 0.08f
+        } else 0f
         if (weapon == WeaponId.BREACHER_SHOTGUN || weapon == WeaponId.LANCER_SNIPER) pumpRackTimer = 0.42f
         if (weapon == WeaponId.HYDRA_CANNON) hydraSpinSpeed = 980f
 
@@ -568,19 +581,28 @@ class NeonArRenderer(
         val b = (weapon.colorHex and 0xFF) / 255f
 
         synchronized(fxLock) {
-            beams.add(BeamEffect(ox, oy, oz, end.x, end.y, end.z, r, g, b, 0.16f, 0.16f))
+            val beamLife = if (weapon == WeaponId.LANCER_SNIPER) 0.34f else 0.16f
+            beams.add(BeamEffect(ox, oy, oz, end.x, end.y, end.z, r, g, b, beamLife, beamLife))
+            extraHits.forEach { eh ->
+                beams.add(BeamEffect(ox, oy, oz, eh.x, eh.y, eh.z, r, g, b, beamLife * 0.85f, beamLife * 0.85f))
+            }
             if (weapon.chainsLightning && hitPoint != null) {
                 chainTargets.forEach { ct ->
                     beams.add(BeamEffect(hitPoint.x, hitPoint.y, hitPoint.z, ct.x, ct.y, ct.z, 0.45f, 0.78f, 1f, 0.26f, 0.26f))
                 }
             }
-            if (hitPoint != null) {
-                val maxSp = currentQualityTier.maxParticles
-                repeat(if (currentQualityTier == QualityTier.HIGH) 9 else 5) {
+            val sparkPoints = buildList {
+                if (hitPoint != null) add(hitPoint)
+                addAll(extraHits.take(4))
+            }
+            val maxSp = currentQualityTier.maxParticles
+            sparkPoints.forEach { pt ->
+                val count = if (extraHits.isNotEmpty()) 3 else if (currentQualityTier == QualityTier.HIGH) 9 else 5
+                repeat(count) {
                     if (sparks.size < maxSp * 2) {
                         sparks.add(
                             SparkEffect(
-                                hitPoint.x, hitPoint.y, hitPoint.z,
+                                pt.x, pt.y, pt.z,
                                 (Random.nextFloat() - 0.5f) * 6.5f,
                                 (Random.nextFloat() - 0.2f) * 5.2f,
                                 (Random.nextFloat() - 0.5f) * 6.5f,
@@ -661,6 +683,49 @@ class NeonArRenderer(
     fun raycastCenter(maxRange: Float): RayHitResult? {
         val snap = snapshot
         val orient = sensorTracker.getCameraOrientation()
+        return raycastDirection(
+            snap,
+            snap.playerX,
+            1.55f + orient.eyeHeightOffset,
+            snap.playerZ,
+            orient.forward.x,
+            orient.forward.y,
+            orient.forward.z,
+            maxRange
+        )
+    }
+
+    /**
+     * Fires a ray offset by yaw/pitch angles relative to the camera's forward axis.
+     * Used for authentic 5-pellet shotgun spread and recoil cones.
+     */
+    fun raycastCone(maxRange: Float, yawOffsetRad: Float, pitchOffsetRad: Float): RayHitResult? {
+        val snap = snapshot
+        val orient = sensorTracker.getCameraOrientation()
+        val sy = sin(yawOffsetRad)
+        val sp = sin(pitchOffsetRad)
+        var dx = orient.forward.x + orient.right.x * sy + orient.up.x * sp
+        var dy = orient.forward.y + orient.right.y * sy + orient.up.y * sp
+        var dz = orient.forward.z + orient.right.z * sy + orient.up.z * sp
+        val len = sqrt(dx * dx + dy * dy + dz * dz).coerceAtLeast(1e-5f)
+        dx /= len; dy /= len; dz /= len
+        return raycastDirection(
+            snap,
+            snap.playerX,
+            1.55f + orient.eyeHeightOffset,
+            snap.playerZ,
+            dx, dy, dz,
+            maxRange
+        )
+    }
+
+    /**
+     * Returns ALL enemies hit along the center rail beam before hitting solid 3D cover.
+     * Used by the Lancer-88 Rail Sniper for true piercing collateral shots.
+     */
+    fun raycastPiercing(maxRange: Float): List<RayHitResult> {
+        val snap = snapshot
+        val orient = sensorTracker.getCameraOrientation()
         val ox = snap.playerX
         val oy = 1.55f + orient.eyeHeightOffset
         val oz = snap.playerZ
@@ -668,7 +733,54 @@ class NeonArRenderer(
         val dy = orient.forward.y
         val dz = orient.forward.z
 
-        // First find closest solid 3D cover pillar blocking the ray
+        var maxAllowedDist = maxRange
+        var coverHit: RayHitResult? = null
+        for (p in snap.pillars) {
+            val d = rayAabbHit(
+                ox, oy, oz, dx, dy, dz,
+                p.x - p.width * 0.5f, 0f, p.z - p.depth * 0.5f,
+                p.x + p.width * 0.5f, p.height, p.z + p.depth * 0.5f
+            )
+            if (d != null && d < maxAllowedDist) {
+                maxAllowedDist = d
+                coverHit = RayHitResult("cover", HitZone.LIMB, d, Vec3(ox + dx * d, oy + dy * d, oz + dz * d), blockedByCover = true)
+            }
+        }
+
+        val hits = ArrayList<RayHitResult>()
+        for (t in snap.targets) {
+            if (!t.alive) continue
+            val h = raycastTarget(t, ox, oy, oz, dx, dy, dz, maxAllowedDist)
+            if (h != null) hits.add(h)
+        }
+        hits.sortBy { it.distance }
+        if (hits.isEmpty() && coverHit != null) hits.add(coverHit)
+        return hits
+    }
+
+    fun getAimEndPoint(yawOffsetRad: Float = 0f, pitchOffsetRad: Float = 0f, range: Float = 38f): Vec3 {
+        val snap = snapshot
+        val orient = sensorTracker.getCameraOrientation()
+        val sy = sin(yawOffsetRad)
+        val sp = sin(pitchOffsetRad)
+        var dx = orient.forward.x + orient.right.x * sy + orient.up.x * sp
+        var dy = orient.forward.y + orient.right.y * sy + orient.up.y * sp
+        var dz = orient.forward.z + orient.right.z * sy + orient.up.z * sp
+        val len = sqrt(dx * dx + dy * dy + dz * dz).coerceAtLeast(1e-5f)
+        dx /= len; dy /= len; dz /= len
+        return Vec3(
+            snap.playerX + dx * range,
+            1.55f + orient.eyeHeightOffset + dy * range,
+            snap.playerZ + dz * range
+        )
+    }
+
+    private fun raycastDirection(
+        snap: RenderSceneSnapshot,
+        ox: Float, oy: Float, oz: Float,
+        dx: Float, dy: Float, dz: Float,
+        maxRange: Float
+    ): RayHitResult? {
         var bestDist = maxRange
         var coverHitPoint: Vec3? = null
         for (p in snap.pillars) {
@@ -686,95 +798,79 @@ class NeonArRenderer(
         var bestHit: RayHitResult? = null
         for (t in snap.targets) {
             if (!t.alive) continue
-            when (t.enemyType) {
-                EnemyType.SOLDIER -> {
-                    val headD = raySphereHit(ox, oy, oz, dx, dy, dz, Vec3(t.x, t.y + 1.68f, t.z), 0.34f)
-                    if (headD != null && headD < bestDist) {
-                        bestDist = headD
-                        bestHit = RayHitResult(t.id, HitZone.HEAD, headD, Vec3(ox + dx * headD, oy + dy * headD, oz + dz * headD))
-                        continue
-                    }
-                    val torsoD = raySphereHit(ox, oy, oz, dx, dy, dz, Vec3(t.x, t.y + 1.12f, t.z), 0.48f)
-                    if (torsoD != null && torsoD < bestDist) {
-                        bestDist = torsoD
-                        bestHit = RayHitResult(t.id, HitZone.TORSO, torsoD, Vec3(ox + dx * torsoD, oy + dy * torsoD, oz + dz * torsoD))
-                        continue
-                    }
-                    val limbD = raySphereHit(ox, oy, oz, dx, dy, dz, Vec3(t.x, t.y + 0.48f, t.z), 0.44f)
-                    if (limbD != null && limbD < bestDist) {
-                        bestDist = limbD
-                        bestHit = RayHitResult(t.id, HitZone.LIMB, limbD, Vec3(ox + dx * limbD, oy + dy * limbD, oz + dz * limbD))
-                    }
-                }
-                EnemyType.ROBOT -> {
-                    val headD = raySphereHit(ox, oy, oz, dx, dy, dz, Vec3(t.x, t.y + 1.92f, t.z), 0.38f)
-                    if (headD != null && headD < bestDist) {
-                        bestDist = headD
-                        bestHit = RayHitResult(t.id, HitZone.HEAD, headD, Vec3(ox + dx * headD, oy + dy * headD, oz + dz * headD))
-                        continue
-                    }
-                    val torsoD = raySphereHit(ox, oy, oz, dx, dy, dz, Vec3(t.x, t.y + 1.32f, t.z), 0.64f)
-                    if (torsoD != null && torsoD < bestDist) {
-                        bestDist = torsoD
-                        bestHit = RayHitResult(t.id, HitZone.TORSO, torsoD, Vec3(ox + dx * torsoD, oy + dy * torsoD, oz + dz * torsoD))
-                        continue
-                    }
-                    val limbD = raySphereHit(ox, oy, oz, dx, dy, dz, Vec3(t.x, t.y + 0.50f, t.z), 0.52f)
-                    if (limbD != null && limbD < bestDist) {
-                        bestDist = limbD
-                        bestHit = RayHitResult(t.id, HitZone.LIMB, limbD, Vec3(ox + dx * limbD, oy + dy * limbD, oz + dz * limbD))
-                    }
-                }
-                EnemyType.BOSS -> {
-                    val coreD = raySphereHit(ox, oy, oz, dx, dy, dz, Vec3(t.x, t.y + 0.14f, t.z), 0.58f)
-                    if (coreD != null && coreD < bestDist) {
-                        bestDist = coreD
-                        bestHit = RayHitResult(t.id, HitZone.HEAD, coreD, Vec3(ox + dx * coreD, oy + dy * coreD, oz + dz * coreD))
-                        continue
-                    }
-                    val hullD = raySphereHit(ox, oy, oz, dx, dy, dz, Vec3(t.x, t.y, t.z), 1.48f)
-                    if (hullD != null && hullD < bestDist) {
-                        bestDist = hullD
-                        bestHit = RayHitResult(t.id, HitZone.TORSO, hullD, Vec3(ox + dx * hullD, oy + dy * hullD, oz + dz * hullD))
-                    }
-                }
-                EnemyType.SWARM_MICRO -> {
-                    val coreD = raySphereHit(ox, oy, oz, dx, dy, dz, Vec3(t.x, t.y, t.z), 0.24f)
-                    if (coreD != null && coreD < bestDist) {
-                        bestDist = coreD
-                        bestHit = RayHitResult(t.id, HitZone.HEAD, coreD, Vec3(ox + dx * coreD, oy + dy * coreD, oz + dz * coreD))
-                        continue
-                    }
-                    val bodyD = raySphereHit(ox, oy, oz, dx, dy, dz, Vec3(t.x, t.y, t.z), 0.58f)
-                    if (bodyD != null && bodyD < bestDist) {
-                        bestDist = bodyD
-                        bestHit = RayHitResult(t.id, HitZone.TORSO, bodyD, Vec3(ox + dx * bodyD, oy + dy * bodyD, oz + dz * bodyD))
-                    }
-                }
-                else -> {
-                    val sc = if (t.isElite) 1.24f else 1.0f
-                    val coreD = raySphereHit(ox, oy, oz, dx, dy, dz, Vec3(t.x, t.y + 0.04f, t.z), 0.36f * sc)
-                    if (coreD != null && coreD < bestDist) {
-                        bestDist = coreD
-                        bestHit = RayHitResult(t.id, HitZone.HEAD, coreD, Vec3(ox + dx * coreD, oy + dy * coreD, oz + dz * coreD))
-                        continue
-                    }
-                    val hullD = raySphereHit(ox, oy, oz, dx, dy, dz, Vec3(t.x, t.y, t.z), 0.78f * sc)
-                    if (hullD != null && hullD < bestDist) {
-                        bestDist = hullD
-                        bestHit = RayHitResult(t.id, HitZone.TORSO, hullD, Vec3(ox + dx * hullD, oy + dy * hullD, oz + dz * hullD))
-                        continue
-                    }
-                    val wingD = raySphereHit(ox, oy, oz, dx, dy, dz, Vec3(t.x, t.y, t.z), 1.08f * sc)
-                    if (wingD != null && wingD < bestDist) {
-                        bestDist = wingD
-                        bestHit = RayHitResult(t.id, HitZone.LIMB, wingD, Vec3(ox + dx * wingD, oy + dy * wingD, oz + dz * wingD))
-                    }
-                }
+            val h = raycastTarget(t, ox, oy, oz, dx, dy, dz, bestDist)
+            if (h != null && h.distance < bestDist) {
+                bestDist = h.distance
+                bestHit = h
             }
         }
         return bestHit ?: coverHitPoint?.let {
             RayHitResult("cover", HitZone.LIMB, bestDist, it, blockedByCover = true)
+        }
+    }
+
+    private fun raycastTarget(
+        t: TargetEntity,
+        ox: Float, oy: Float, oz: Float,
+        dx: Float, dy: Float, dz: Float,
+        maxDist: Float
+    ): RayHitResult? {
+        return when (t.enemyType) {
+            EnemyType.SOLDIER -> {
+                raySphereHit(ox, oy, oz, dx, dy, dz, Vec3(t.x, t.y + 1.68f, t.z), 0.34f)
+                    ?.takeIf { it < maxDist }
+                    ?.let { return RayHitResult(t.id, HitZone.HEAD, it, Vec3(ox + dx * it, oy + dy * it, oz + dz * it)) }
+                raySphereHit(ox, oy, oz, dx, dy, dz, Vec3(t.x, t.y + 1.12f, t.z), 0.48f)
+                    ?.takeIf { it < maxDist }
+                    ?.let { return RayHitResult(t.id, HitZone.TORSO, it, Vec3(ox + dx * it, oy + dy * it, oz + dz * it)) }
+                raySphereHit(ox, oy, oz, dx, dy, dz, Vec3(t.x, t.y + 0.48f, t.z), 0.44f)
+                    ?.takeIf { it < maxDist }
+                    ?.let { return RayHitResult(t.id, HitZone.LIMB, it, Vec3(ox + dx * it, oy + dy * it, oz + dz * it)) }
+                null
+            }
+            EnemyType.ROBOT -> {
+                raySphereHit(ox, oy, oz, dx, dy, dz, Vec3(t.x, t.y + 1.92f, t.z), 0.38f)
+                    ?.takeIf { it < maxDist }
+                    ?.let { return RayHitResult(t.id, HitZone.HEAD, it, Vec3(ox + dx * it, oy + dy * it, oz + dz * it)) }
+                raySphereHit(ox, oy, oz, dx, dy, dz, Vec3(t.x, t.y + 1.32f, t.z), 0.64f)
+                    ?.takeIf { it < maxDist }
+                    ?.let { return RayHitResult(t.id, HitZone.TORSO, it, Vec3(ox + dx * it, oy + dy * it, oz + dz * it)) }
+                raySphereHit(ox, oy, oz, dx, dy, dz, Vec3(t.x, t.y + 0.50f, t.z), 0.52f)
+                    ?.takeIf { it < maxDist }
+                    ?.let { return RayHitResult(t.id, HitZone.LIMB, it, Vec3(ox + dx * it, oy + dy * it, oz + dz * it)) }
+                null
+            }
+            EnemyType.BOSS -> {
+                raySphereHit(ox, oy, oz, dx, dy, dz, Vec3(t.x, t.y + 0.14f, t.z), 0.58f)
+                    ?.takeIf { it < maxDist }
+                    ?.let { return RayHitResult(t.id, HitZone.HEAD, it, Vec3(ox + dx * it, oy + dy * it, oz + dz * it)) }
+                raySphereHit(ox, oy, oz, dx, dy, dz, Vec3(t.x, t.y, t.z), 1.48f)
+                    ?.takeIf { it < maxDist }
+                    ?.let { return RayHitResult(t.id, HitZone.TORSO, it, Vec3(ox + dx * it, oy + dy * it, oz + dz * it)) }
+                null
+            }
+            EnemyType.SWARM_MICRO -> {
+                raySphereHit(ox, oy, oz, dx, dy, dz, Vec3(t.x, t.y, t.z), 0.24f)
+                    ?.takeIf { it < maxDist }
+                    ?.let { return RayHitResult(t.id, HitZone.HEAD, it, Vec3(ox + dx * it, oy + dy * it, oz + dz * it)) }
+                raySphereHit(ox, oy, oz, dx, dy, dz, Vec3(t.x, t.y, t.z), 0.58f)
+                    ?.takeIf { it < maxDist }
+                    ?.let { return RayHitResult(t.id, HitZone.TORSO, it, Vec3(ox + dx * it, oy + dy * it, oz + dz * it)) }
+                null
+            }
+            else -> {
+                val sc = if (t.isElite) 1.24f else 1.0f
+                raySphereHit(ox, oy, oz, dx, dy, dz, Vec3(t.x, t.y + 0.04f, t.z), 0.36f * sc)
+                    ?.takeIf { it < maxDist }
+                    ?.let { return RayHitResult(t.id, HitZone.HEAD, it, Vec3(ox + dx * it, oy + dy * it, oz + dz * it)) }
+                raySphereHit(ox, oy, oz, dx, dy, dz, Vec3(t.x, t.y, t.z), 0.78f * sc)
+                    ?.takeIf { it < maxDist }
+                    ?.let { return RayHitResult(t.id, HitZone.TORSO, it, Vec3(ox + dx * it, oy + dy * it, oz + dz * it)) }
+                raySphereHit(ox, oy, oz, dx, dy, dz, Vec3(t.x, t.y, t.z), 1.08f * sc)
+                    ?.takeIf { it < maxDist }
+                    ?.let { return RayHitResult(t.id, HitZone.LIMB, it, Vec3(ox + dx * it, oy + dy * it, oz + dz * it)) }
+                null
+            }
         }
     }
 
@@ -858,7 +954,7 @@ class NeonArRenderer(
 
         val targetAds = if (snap.isAds && !snap.isShowcase) 1f else 0f
         adsBlend += (targetAds - adsBlend) * (dt * 12f).coerceAtMost(1f)
-        val desiredFov = (snap.fov - adsBlend * snap.weapon.adsFovDelta).coerceIn(28f, 88f)
+        val desiredFov = (snap.fov - adsBlend * snap.weapon.adsFovDelta * snap.scopeZoomMult.coerceIn(0.6f, 1.8f)).coerceIn(18f, 92f)
         if (abs(desiredFov - currentFov) > 0.1f) {
             currentFov = desiredFov
             Matrix.perspectiveM(projMatrix, 0, currentFov, aspect, 0.08f, 180f)
@@ -1360,34 +1456,42 @@ class NeonArRenderer(
     }
 
     private fun drawFirstPersonWeapon(weapon: WeaponId, heatLevel: Float) {
+        val snap = snapshot
         Matrix.setIdentityM(viewMatrix, 0)
         Matrix.multiplyMM(vpMatrix, 0, projMatrix, 0, viewMatrix, 0)
         GLES30.glUseProgram(program)
-        val hipX = 0.19f
-        val hipY = -0.20f
+        val hipX = (0.19f + snap.weaponHipOffsetX).coerceIn(0.04f, 0.36f)
+        val hipY = (-0.20f + snap.weaponHipOffsetY).coerceIn(-0.34f, -0.06f)
         val hipZ = -0.68f
         val pumpKick = if (pumpRackTimer > 0f) sin((pumpRackTimer / 0.42f) * PI).toFloat() else 0f
         val jitterX = if (weapon == WeaponId.VIPER_SMG && recoilAmount > 0.03f) sin(elapsedSec * 90f) * 0.012f else 0f
         val boltRoll = if (weapon == WeaponId.LANCER_SNIPER) pumpKick * 18f else 0f
-        val x = hipX * (1f - adsBlend) + jitterX
-        val y = hipY + adsBlend * 0.13f - recoilAmount * 0.025f - pumpKick * 0.04f
-        val z = hipZ + recoilAmount * 0.18f + adsBlend * 0.12f
+        val swayX = if (snap.scopeBreathSway && adsBlend > 0.25f) sin(elapsedSec * 1.15f) * 0.0045f * adsBlend else 0f
+        val swayY = if (snap.scopeBreathSway && adsBlend > 0.25f) sin(elapsedSec * 2.3f) * 0.0030f * adsBlend else 0f
+        val x = hipX * (1f - adsBlend) + jitterX + swayX
+        val y = hipY * (1f - adsBlend) + (-0.072f) * adsBlend - recoilAmount * 0.025f - pumpKick * 0.04f + swayY
+        val z = hipZ + recoilAmount * 0.18f + adsBlend * 0.14f
         val reloadTilt = if (reloadTimer > 0f) sin((reloadTimer / reloadDuration) * PI).toFloat() * 42f else 0f
         val inspectSpin = if (inspectTimer > 0f) sin((inspectTimer / 1.6f) * PI).toFloat() * 58f else 0f
         val breathY = sin(elapsedSec * 2.1f) * 0.005f * (1f - adsBlend)
+        val wScale = 0.90f * snap.weaponScale.coerceIn(0.75f, 1.35f)
 
         Matrix.setIdentityM(tempBaseMatrix, 0)
         Matrix.translateM(tempBaseMatrix, 0, x, y + breathY, z)
         Matrix.rotateM(tempBaseMatrix, 0, recoilAmount * (if (weapon == WeaponId.PULSE_BLASTER) 28f else 21f) - reloadTilt * 0.45f, 1f, 0f, 0f)
         Matrix.rotateM(tempBaseMatrix, 0, inspectSpin, 0f, 1f, 0f)
         Matrix.rotateM(tempBaseMatrix, 0, reloadTilt + boltRoll, 0f, 0f, 1f)
-        Matrix.scaleM(tempBaseMatrix, 0, 0.90f, 0.90f, 0.90f)
+        Matrix.scaleM(tempBaseMatrix, 0, wScale, wScale, wScale)
 
         val heatFlash = if (weapon.hasOverheat) (heatLevel * 0.5f) else 0f
         val heatTint = if (weapon.hasOverheat && heatLevel > 0.4f) {
             if (heatLevel > 0.8f) 0xF43F5EL else 0xFB923CL
         } else -1L
-        val flashAmt = (muzzleFlashTimer * 6.5f).coerceAtLeast(heatFlash)
+        val flashAmt = if (snap.muzzleFlashEnabled) {
+            (muzzleFlashTimer * 6.5f).coerceAtLeast(heatFlash)
+        } else {
+            heatFlash
+        }
         System.arraycopy(tempBaseMatrix, 0, modelMatrix, 0, 16)
         drawMesh(weaponMeshes[weapon] ?: weaponMeshes.values.first(), flashAmt, 1f, heatTint)
         if (weapon == WeaponId.HYDRA_CANNON) {

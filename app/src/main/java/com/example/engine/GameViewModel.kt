@@ -32,6 +32,7 @@ import com.example.model.HitZone
 import com.example.model.KillFeedEntry
 import com.example.model.LootType
 import com.example.model.OrientationMode
+import com.example.model.ScopeReticleStyle
 import com.example.model.ScoreboardRow
 import com.example.model.ScreenPhase
 import com.example.model.SpikeSite
@@ -111,6 +112,10 @@ class GameViewModel(application: Application) : AndroidViewModel(application) {
     private var holdingSpikeAction = false
     private var spikeHoldProgress = 0f
     private var latestEnvProfile = EnvironmentProfile()
+    private var hydraSpoolInternal = 0f
+    private var lastAutoFireLockMs = 0L
+    private var isHoldingFire = false
+    private var lastStepDirAtMs = 0L
 
     private val worldTargets = ArrayList<TargetEntity>()
     private val worldPickups = ArrayList<GroundPickup>()
@@ -215,6 +220,14 @@ class GameViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
 
+        // Smooth Hydra-6 rotary spool spin-up / spin-down
+        if (isHoldingFire && st.selectedWeapon == WeaponId.HYDRA_CANNON && st.phase == ScreenPhase.PLAYING) {
+            hydraSpoolInternal = (hydraSpoolInternal + dt * 0.85f).coerceAtMost(1f)
+        } else {
+            hydraSpoolInternal = (hydraSpoolInternal - dt * 0.55f).coerceAtLeast(0f)
+        }
+        val moveDirText = if (st.lastMoveDirLabel != "IDLE" && nowMs - lastStepDirAtMs > 1400L) "IDLE" else st.lastMoveDirLabel
+
         when (st.phase) {
             ScreenPhase.COUNTDOWN -> {
                 val left = (st.timeLeftSec - dt).coerceAtLeast(0f)
@@ -302,7 +315,9 @@ class GameViewModel(application: Application) : AndroidViewModel(application) {
                         pitchDeg = livePitch,
                         envProfile = latestEnvProfile,
                         qualityTier = qualityTier,
-                        fpsEstimate = fpsEst
+                        fpsEstimate = fpsEst,
+                        hydraSpoolFrac = hydraSpoolInternal,
+                        lastMoveDirLabel = moveDirText
                     )
                 }
             }
@@ -541,6 +556,16 @@ class GameViewModel(application: Application) : AndroidViewModel(application) {
         val lockedTarget = aimId?.let { id -> worldTargets.find { it.id == id } }
         val currentSectorName = worldSectors.minByOrNull { GeoMath.dist2D(playerX, playerZ, it.x, it.z) }?.name ?: "CORE HUB"
         val dashFrac = ((dashReadyAtMs - nowMs).toFloat() / 3200f).coerceIn(0f, 1f)
+        val moveDirNow = if (st.lastMoveDirLabel != "IDLE" && nowMs - lastStepDirAtMs > 1400L) "IDLE" else st.lastMoveDirLabel
+
+        // Optional Auto-Fire on Target Lock (configurable in Settings -> Scopes)
+        if (st.settings.autoFireOnLock && alive && aimId != null && !st.reloading) {
+            val fireCd = effectiveFireRateMs(st.selectedWeapon)
+            if (nowMs - lastAutoFireLockMs >= fireCd) {
+                lastAutoFireLockMs = nowMs
+                fireOnce()
+            }
+        }
 
         _uiState.update {
             it.copy(
@@ -577,7 +602,9 @@ class GameViewModel(application: Application) : AndroidViewModel(application) {
                 lockedTargetShielded = lockedTarget?.shieldedById != null,
                 envProfile = latestEnvProfile,
                 qualityTier = qualityTier,
-                fpsEstimate = fpsEst
+                fpsEstimate = fpsEst,
+                hydraSpoolFrac = hydraSpoolInternal,
+                lastMoveDirLabel = moveDirNow
             )
         }
     }
@@ -1012,15 +1039,35 @@ class GameViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    private fun effectiveFireRateMs(w: WeaponId): Long {
+        return if (w == WeaponId.HYDRA_CANNON) {
+            // Spools from 124ms down to 58ms as rotary barrels reach max RPM
+            (124L - (hydraSpoolInternal * 66f).toLong()).coerceIn(58L, 124L)
+        } else {
+            w.fireRateMs
+        }
+    }
+
     fun onFireStart() {
         val st = _uiState.value
         if (st.phase != ScreenPhase.PLAYING || !st.alive) return
+        // Reload-cancel if magazine still has at least 1 round!
+        if (st.reloading) {
+            val clipNow = st.ammoMap[st.selectedWeapon]?.clip ?: 0
+            if (clipNow > 0) {
+                reloadJob?.cancel()
+                _uiState.update { it.copy(reloading = false, reloadProgress = 0f) }
+            } else {
+                return
+            }
+        }
+        isHoldingFire = true
         if (st.selectedWeapon.automatic) {
             autoFireJob?.cancel()
             autoFireJob = viewModelScope.launch {
                 while (true) {
                     fireOnce()
-                    delay(_uiState.value.selectedWeapon.fireRateMs)
+                    delay(effectiveFireRateMs(_uiState.value.selectedWeapon))
                 }
             }
         } else {
@@ -1029,6 +1076,7 @@ class GameViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun onFireEnd() {
+        isHoldingFire = false
         autoFireJob?.cancel()
         autoFireJob = null
     }
@@ -1043,15 +1091,17 @@ class GameViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
         val now = System.currentTimeMillis()
-        if (now - lastFireMs < w.fireRateMs - 14L) return
+        val cd = effectiveFireRateMs(w)
+        if (now - lastFireMs < cd - 14L) return
         lastFireMs = now
 
         if (w == WeaponId.CHRONO_DMR && w.burstCount > 1) {
             burstJob?.cancel()
             burstJob = viewModelScope.launch {
-                repeat(w.burstCount) {
-                    executeSingleShot(w)
-                    if (it < w.burstCount - 1) delay(78L)
+                repeat(w.burstCount) { idx ->
+                    val pitchClimb = idx * 0.008f * (if (_uiState.value.isAds) 0.5f else 1.0f)
+                    executeSingleShot(w, pitchOffsetOverrideRad = pitchClimb)
+                    if (idx < w.burstCount - 1) delay(74L)
                 }
             }
         } else {
@@ -1059,7 +1109,7 @@ class GameViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    private fun executeSingleShot(w: WeaponId) {
+    private fun executeSingleShot(w: WeaponId, pitchOffsetOverrideRad: Float = 0f) {
         val st = _uiState.value
         val ammo = st.ammoMap[w] ?: return
         if (ammo.clip <= 0) {
@@ -1086,36 +1136,104 @@ class GameViewModel(application: Application) : AndroidViewModel(application) {
         vibrate(if (w.heavyShake) 55 else 18)
 
         val renderer = rendererRef
-        val hit = renderer?.raycastCenter(w.rangeM)
         val boost = if (System.currentTimeMillis() < dmgBoostUntilMs) 1.5f else 1f
         val chainPoints = ArrayList<Vec3>()
+        val extraHits = ArrayList<Vec3>()
+        var primaryHitPoint: Vec3? = null
 
-        if (hit != null && !hit.blockedByCover) {
-            val target = worldTargets.find { it.id == hit.targetId }
-            if (target != null && target.alive) {
-                val baseDmg = w.damage * w.pellets
-                val zoneMult = when (hit.zone) {
-                    HitZone.HEAD -> w.headshotMult
-                    HitZone.TORSO -> 1.0f
-                    HitZone.LIMB -> w.limbMult
+        when (w) {
+            WeaponId.BREACHER_SHOTGUN -> {
+                // Authentic 5-pellet cone spread: center + 4 angled pellets
+                val spread = if (st.isAds) 0.042f else 0.072f
+                val offsets = listOf(
+                    0f to 0f,
+                    -spread to spread * 0.65f,
+                    spread to spread * 0.65f,
+                    -spread * 0.72f to -spread * 0.75f,
+                    spread * 0.72f to -spread * 0.75f
+                )
+                offsets.forEachIndexed { idx, (yawOff, pitchOff) ->
+                    val pHit = renderer?.raycastCone(w.rangeM, yawOff, pitchOff)
+                    val endPt = pHit?.hitPoint ?: renderer?.getAimEndPoint(yawOff, pitchOff, 24f)
+                    if (idx == 0) primaryHitPoint = endPt else if (endPt != null) extraHits.add(endPt)
+                    if (pHit != null && !pHit.blockedByCover) {
+                        val target = worldTargets.find { it.id == pHit.targetId }
+                        if (target != null && target.alive) {
+                            val zoneMult = when (pHit.zone) {
+                                HitZone.HEAD -> w.headshotMult
+                                HitZone.TORSO -> 1.0f
+                                HitZone.LIMB -> w.limbMult
+                            }
+                            val falloff = (1f - (pHit.distance / w.rangeM) * 0.45f).coerceIn(0.55f, 1f)
+                            val shieldLinkMult = if (target.shieldedById != null) 0.65f else 1.0f
+                            val dmg = (w.damage * zoneMult * boost * falloff * shieldLinkMult).toInt().coerceAtLeast(1)
+                            applyDamageToTarget(target, dmg, pHit.zone, w, target.shieldedById != null)
+                        }
+                    }
                 }
-                val shieldLinkMult = if (target.shieldedById != null) 0.65f else 1.0f
-                val finalDmg = (baseDmg * zoneMult * boost * shieldLinkMult).toInt().coerceAtLeast(1)
-                applyDamageToTarget(target, finalDmg, hit.zone, w, target.shieldedById != null)
+            }
+            WeaponId.LANCER_SNIPER -> {
+                // Authentic piercing rail shot damaging all lined-up enemies before cover
+                val pierceHits = renderer?.raycastPiercing(w.rangeM).orEmpty()
+                primaryHitPoint = pierceHits.lastOrNull()?.hitPoint
+                    ?: renderer?.getAimEndPoint(0f, 0f, 90f)
+                pierceHits.filter { !it.blockedByCover }.forEachIndexed { idx, pHit ->
+                    val target = worldTargets.find { it.id == pHit.targetId }
+                    if (target != null && target.alive) {
+                        val zoneMult = when (pHit.zone) {
+                            HitZone.HEAD -> w.headshotMult
+                            HitZone.TORSO -> 1.0f
+                            HitZone.LIMB -> w.limbMult
+                        }
+                        val pierceMult = when (idx) {
+                            0 -> 1.0f
+                            1 -> 0.78f
+                            else -> 0.62f
+                        }
+                        val shieldLinkMult = if (target.shieldedById != null) 0.75f else 1.0f
+                        val finalDmg = (w.damage * zoneMult * boost * pierceMult * shieldLinkMult).toInt().coerceAtLeast(1)
+                        applyDamageToTarget(target, finalDmg, pHit.zone, w, target.shieldedById != null)
+                    }
+                }
+                if (pierceHits.count { !it.blockedByCover } >= 2) {
+                    showToast("COLLATERAL PIERCE x${pierceHits.count { !it.blockedByCover }}!", 0xFFC084FC)
+                }
+            }
+            else -> {
+                val hit = if (pitchOffsetOverrideRad != 0f) {
+                    renderer?.raycastCone(w.rangeM, 0f, pitchOffsetOverrideRad)
+                } else {
+                    renderer?.raycastCenter(w.rangeM)
+                }
+                primaryHitPoint = hit?.hitPoint
+                if (hit != null && !hit.blockedByCover) {
+                    val target = worldTargets.find { it.id == hit.targetId }
+                    if (target != null && target.alive) {
+                        val zoneMult = when (hit.zone) {
+                            HitZone.HEAD -> w.headshotMult
+                            HitZone.TORSO -> 1.0f
+                            HitZone.LIMB -> w.limbMult
+                        }
+                        val shieldLinkMult = if (target.shieldedById != null) 0.65f else 1.0f
+                        val finalDmg = (w.damage * zoneMult * boost * shieldLinkMult).toInt().coerceAtLeast(1)
+                        applyDamageToTarget(target, finalDmg, hit.zone, w, target.shieldedById != null)
 
-                if (w.chainsLightning) {
-                    val nearby = worldTargets
-                        .filter { it.alive && it.id != target.id && GeoMath.dist2D(target.x, target.z, it.x, it.z) <= 8.5f }
-                        .take(2)
-                    nearby.forEach { n ->
-                        chainPoints.add(Vec3(n.x, if (n.isOperator) n.y + 1.2f else n.y, n.z))
-                        applyDamageToTarget(n, (finalDmg * 0.55f).toInt(), HitZone.TORSO, w, false)
+                        if (w.chainsLightning) {
+                            val nearby = worldTargets
+                                .filter { it.alive && it.id != target.id && GeoMath.dist2D(target.x, target.z, it.x, it.z) <= 9.5f }
+                                .sortedBy { GeoMath.dist2D(target.x, target.z, it.x, it.z) }
+                                .take(3)
+                            nearby.forEach { n ->
+                                chainPoints.add(Vec3(n.x, if (n.isOperator) n.y + 1.2f else n.y, n.z))
+                                applyDamageToTarget(n, (finalDmg * 0.58f).toInt().coerceAtLeast(1), HitZone.TORSO, w, false)
+                            }
+                        }
                     }
                 }
             }
         }
 
-        renderer?.triggerFireFx(w, hit?.hitPoint, chainPoints)
+        renderer?.triggerFireFx(w, primaryHitPoint, chainPoints, extraHits)
         _uiState.update {
             it.copy(
                 ammoMap = nextMap,
@@ -1394,15 +1512,46 @@ class GameViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun updatePdrStep(dx: Float, dz: Float, stepM: Float, speedMps: Float) {
+    /**
+     * Moves player in camera-relative directions (FWD/BACK/LEFT/RIGHT) for the optional on-screen pad.
+     */
+    fun movePlayerRelative(forwardAmount: Float, rightAmount: Float) {
+        val headingRad = Math.toRadians((rendererRef?.currentHeadingDeg ?: _uiState.value.headingDeg).toDouble()).toFloat()
+        val fwdX = sin(headingRad)
+        val fwdZ = -cos(headingRad)
+        val rightX = cos(headingRad)
+        val rightZ = sin(headingRad)
+        val step = 1.05f * _uiState.value.settings.stepStrideScale.coerceIn(0.5f, 2.0f)
+        val dx = (fwdX * forwardAmount + rightX * rightAmount) * step
+        val dz = (fwdZ * forwardAmount + rightZ * rightAmount) * step
+        movePlayerWorld(dx, dz)
+        val dir = when {
+            forwardAmount > 0.2f -> "FWD"
+            forwardAmount < -0.2f -> "BACK"
+            rightAmount > 0.2f -> "RIGHT"
+            rightAmount < -0.2f -> "LEFT"
+            else -> "IDLE"
+        }
+        lastStepDirAtMs = System.currentTimeMillis()
+        _uiState.update {
+            it.copy(
+                lastMoveDirLabel = dir,
+                distanceWalkedM = it.distanceWalkedM + kotlin.math.sqrt(dx * dx + dz * dz)
+            )
+        }
+    }
+
+    fun updatePdrStep(dx: Float, dz: Float, stepM: Float, speedMps: Float, dirLabel: String = "FWD") {
         if (!_uiState.value.settings.pdrWalkEnabled) return
         movePlayerWorld(dx, dz)
+        lastStepDirAtMs = System.currentTimeMillis()
         _uiState.update {
             it.copy(
                 pdrSteps = it.pdrSteps + 1,
                 pdrActive = true,
                 walkingSpeedMps = speedMps,
-                distanceWalkedM = it.distanceWalkedM + stepM
+                distanceWalkedM = it.distanceWalkedM + stepM,
+                lastMoveDirLabel = dirLabel
             )
         }
     }
@@ -1423,8 +1572,16 @@ class GameViewModel(application: Application) : AndroidViewModel(application) {
     fun updatePermissions(cam: Boolean, loc: Boolean) {
         _uiState.update { it.copy(cameraPermissionGranted = cam, locationPermissionGranted = loc) }
     }
-    fun updateSensorStatus(motion: Boolean, compass: Boolean, label: String, pdrReady: Boolean) {
-        _uiState.update { it.copy(motionSensorReady = motion, compassReady = compass, sensorLabel = label, pdrActive = pdrReady && it.settings.pdrWalkEnabled) }
+    fun updateSensorStatus(motion: Boolean, compass: Boolean, label: String, pdrReady: Boolean, lastMoveDir: String = "IDLE") {
+        _uiState.update {
+            it.copy(
+                motionSensorReady = motion,
+                compassReady = compass,
+                sensorLabel = label,
+                pdrActive = pdrReady && it.settings.pdrWalkEnabled,
+                lastMoveDirLabel = if (lastMoveDir != "IDLE") lastMoveDir else it.lastMoveDirLabel
+            )
+        }
     }
     fun toggleMap() { _uiState.update { it.copy(showMap = !it.showMap, isAds = false) } }
     fun toggleSettings() { _uiState.update { it.copy(showSettings = !it.showSettings) } }
@@ -1478,7 +1635,13 @@ class GameViewModel(application: Application) : AndroidViewModel(application) {
                 pdrWalkEnabled = cur.pdrWalkEnabled,
                 adaptiveEnvEnabled = cur.adaptiveEnvEnabled,
                 autoQualityEnabled = cur.autoQualityEnabled,
-                dronePhysicsIntensity = cur.dronePhysicsIntensity
+                dronePhysicsIntensity = cur.dronePhysicsIntensity,
+                trueArLock = cur.trueArLock,
+                stepStrideScale = cur.stepStrideScale,
+                stepSensitivity = cur.stepSensitivity,
+                gyroSmoothing = cur.gyroSmoothing,
+                cameraYawTrimDeg = cur.cameraYawTrimDeg,
+                cameraScrimAlpha = cur.cameraScrimAlpha
             )
         }
     }
@@ -1509,7 +1672,13 @@ class GameViewModel(application: Application) : AndroidViewModel(application) {
             gridOpacity = st.settings.gridOpacity,
             envProfile = latestEnvProfile,
             adaptiveEnvEnabled = st.settings.adaptiveEnvEnabled,
-            autoQualityEnabled = st.settings.autoQualityEnabled
+            autoQualityEnabled = st.settings.autoQualityEnabled,
+            scopeZoomMult = st.settings.scopeZoomMult,
+            scopeBreathSway = st.settings.scopeBreathSway,
+            muzzleFlashEnabled = st.settings.muzzleFlashEnabled,
+            weaponScale = st.settings.weaponScale,
+            weaponHipOffsetX = st.settings.weaponHipOffsetX,
+            weaponHipOffsetY = st.settings.weaponHipOffsetY
         )
     }
 
@@ -1537,6 +1706,7 @@ class GameViewModel(application: Application) : AndroidViewModel(application) {
             .putBoolean("show_telemetry", s.showTelemetry)
             .putBoolean("show_killfeed", s.showKillFeed)
             .putBoolean("show_weapon_bar", s.showWeaponBar)
+            .putBoolean("show_move_stick", s.showMoveStick)
             .putBoolean("show_grid", s.showWorldGrid)
             .putFloat("grid_opacity", s.gridOpacity)
             .putString("hit_sound", s.hitSoundStyle.name)
@@ -1552,6 +1722,26 @@ class GameViewModel(application: Application) : AndroidViewModel(application) {
             .putBoolean("adaptive_env", s.adaptiveEnvEnabled)
             .putBoolean("auto_quality", s.autoQualityEnabled)
             .putFloat("drone_phys", s.dronePhysicsIntensity)
+            .putBoolean("true_ar_lock", s.trueArLock)
+            .putFloat("step_stride", s.stepStrideScale)
+            .putFloat("step_sens", s.stepSensitivity)
+            .putFloat("gyro_smooth", s.gyroSmoothing)
+            .putFloat("cam_yaw_trim", s.cameraYawTrimDeg)
+            .putFloat("cam_scrim", s.cameraScrimAlpha)
+            .putString("scope_reticle", s.scopeReticleStyle.name)
+            .putFloat("scope_zoom", s.scopeZoomMult)
+            .putFloat("scope_vignette", s.scopeVignetteAlpha)
+            .putBoolean("scope_sway", s.scopeBreathSway)
+            .putBoolean("hold_to_ads", s.holdToAds)
+            .putBoolean("auto_fire_lock", s.autoFireOnLock)
+            .putBoolean("muzzle_flash", s.muzzleFlashEnabled)
+            .putFloat("weapon_scale", s.weaponScale)
+            .putFloat("weapon_hip_x", s.weaponHipOffsetX)
+            .putFloat("weapon_hip_y", s.weaponHipOffsetY)
+            .putFloat("hitmarker_scale", s.hitmarkerScale)
+            .putFloat("shake_mult", s.screenShakeMult)
+            .putFloat("dmg_flash_alpha", s.damageFlashAlpha)
+            .putFloat("weapon_bar_scale", s.weaponBarScale)
             .apply()
     }
 
@@ -1578,6 +1768,7 @@ class GameViewModel(application: Application) : AndroidViewModel(application) {
         showTelemetry = prefs.getBoolean("show_telemetry", true),
         showKillFeed = prefs.getBoolean("show_killfeed", true),
         showWeaponBar = prefs.getBoolean("show_weapon_bar", true),
+        showMoveStick = prefs.getBoolean("show_move_stick", false),
         showWorldGrid = prefs.getBoolean("show_grid", true),
         gridOpacity = prefs.getFloat("grid_opacity", 0.45f).coerceIn(0.1f, 0.9f),
         hitSoundStyle = runCatching { HitSoundStyle.valueOf(prefs.getString("hit_sound", "CRISP")!!) }.getOrDefault(HitSoundStyle.CRISP),
@@ -1592,7 +1783,27 @@ class GameViewModel(application: Application) : AndroidViewModel(application) {
         pdrWalkEnabled = prefs.getBoolean("pdr_walk", true),
         adaptiveEnvEnabled = prefs.getBoolean("adaptive_env", true),
         autoQualityEnabled = prefs.getBoolean("auto_quality", true),
-        dronePhysicsIntensity = prefs.getFloat("drone_phys", 1.0f).coerceIn(0.5f, 1.6f)
+        dronePhysicsIntensity = prefs.getFloat("drone_phys", 1.0f).coerceIn(0.5f, 1.6f),
+        trueArLock = prefs.getBoolean("true_ar_lock", true),
+        stepStrideScale = prefs.getFloat("step_stride", 1.0f).coerceIn(0.5f, 2.0f),
+        stepSensitivity = prefs.getFloat("step_sens", 1.0f).coerceIn(0.5f, 2.0f),
+        gyroSmoothing = prefs.getFloat("gyro_smooth", 0.45f).coerceIn(0.1f, 0.95f),
+        cameraYawTrimDeg = prefs.getFloat("cam_yaw_trim", 0f).coerceIn(-45f, 45f),
+        cameraScrimAlpha = prefs.getFloat("cam_scrim", 0.22f).coerceIn(0f, 0.65f),
+        scopeReticleStyle = runCatching { ScopeReticleStyle.valueOf(prefs.getString("scope_reticle", "AUTO")!!) }.getOrDefault(ScopeReticleStyle.AUTO),
+        scopeZoomMult = prefs.getFloat("scope_zoom", 1.0f).coerceIn(0.7f, 1.6f),
+        scopeVignetteAlpha = prefs.getFloat("scope_vignette", 0.88f).coerceIn(0.25f, 1.0f),
+        scopeBreathSway = prefs.getBoolean("scope_sway", true),
+        holdToAds = prefs.getBoolean("hold_to_ads", false),
+        autoFireOnLock = prefs.getBoolean("auto_fire_lock", false),
+        muzzleFlashEnabled = prefs.getBoolean("muzzle_flash", true),
+        weaponScale = prefs.getFloat("weapon_scale", 1.0f).coerceIn(0.75f, 1.35f),
+        weaponHipOffsetX = prefs.getFloat("weapon_hip_x", 0f).coerceIn(-0.12f, 0.12f),
+        weaponHipOffsetY = prefs.getFloat("weapon_hip_y", 0f).coerceIn(-0.12f, 0.12f),
+        hitmarkerScale = prefs.getFloat("hitmarker_scale", 1.0f).coerceIn(0.6f, 1.6f),
+        screenShakeMult = prefs.getFloat("shake_mult", 1.0f).coerceIn(0f, 1.6f),
+        damageFlashAlpha = prefs.getFloat("dmg_flash_alpha", 0.65f).coerceIn(0f, 1.0f),
+        weaponBarScale = prefs.getFloat("weapon_bar_scale", 1.0f).coerceIn(0.8f, 1.3f)
     )
 
     private fun saveCareerStats(c: CareerStats) {
